@@ -1,0 +1,253 @@
+name: train
+
+# Continuous training of King.  Every scheduled run resumes the latest VQ and
+# LM checkpoints, recomputes the frozen-tokenizer codes only when the VQ
+# checkpoint changed, and spends the rest of the job on the MaskGIT LM.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      job_minutes:
+        description: "Wall-clock budget for this job"
+        default: "330"
+      vq_minutes:
+        description: "Extra VQ tokenizer training (0 = frozen)"
+        default: "0"
+      lm_minutes:
+        description: "Cap LM training (0 = use the remaining budget)"
+        default: "0"
+      fresh_codes:
+        description: "1 = force recomputing VQ codes"
+        default: "0"
+  push:
+    branches: [master]
+    paths: [".github/workflows/train.yml"]
+
+concurrency:
+  group: king-train
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  JOB_MINUTES: ${{ github.event.inputs.job_minutes || '330' }}
+  VQ_MINUTES_IN: ${{ github.event.inputs.vq_minutes || '0' }}
+  LM_MINUTES_IN: ${{ github.event.inputs.lm_minutes || '0' }}
+  FRESH_CODES: ${{ github.event.inputs.fresh_codes || '0' }}
+  OMP_NUM_THREADS: "4"
+  THREADS: "4"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start clock
+        run: |
+          echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          mkdir -p runs data
+
+      - name: Python deps
+        run: python3 -m pip install --quiet --disable-pip-version-check numpy pillow pyarrow
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ./build/king_gradcheck
+
+      - name: Restore dataset cache
+        id: datacache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/images.raw
+            data/captions.txt
+            data/val.raw
+            data/val.txt
+            data/bpe.txt
+            data/.manifest
+          key: king-data-${{ hashFiles('scripts/fetch_data.py') }}
+
+      - name: Fetch dataset
+        run: python3 scripts/fetch_data.py --out data
+
+      - name: Train tokenizer (BPE)
+        run: |
+          if [ ! -s data/bpe.txt ]; then
+            ./build/king_train_bpe --captions data/captions.txt --out data/bpe.txt --vocab 1536
+          fi
+          ls -l data/
+
+      - name: Save dataset cache
+        if: steps.datacache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/images.raw
+            data/captions.txt
+            data/val.raw
+            data/val.txt
+            data/bpe.txt
+            data/.manifest
+          key: king-data-${{ hashFiles('scripts/fetch_data.py') }}
+
+      - name: Restore checkpoints
+        uses: actions/cache/restore@v4
+        with:
+          path: runs
+          key: king-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: king-ckpt-
+
+      - name: Stage 1 - VQ tokenizer
+        id: vq
+        run: |
+          vq_min="$VQ_MINUTES_IN"
+          if [ ! -s runs/vq.bin ]; then
+            vq_min=60
+          fi
+          if [ "$vq_min" -gt 0 ]; then
+            ./build/king_train_vq \
+              --data data/images.raw --val data/val.raw \
+              --out runs/vq.bin --grid runs/vq_grid.png \
+              --batch 16 --steps 100000000 --minutes "$vq_min" \
+              --lr 2e-4 --beta 0.25 --warmup 300 --save 100 \
+              --log 10 --val-every 100 --restart-every 200 \
+              --threads "$THREADS"
+          else
+            echo "VQ tokenizer frozen"
+          fi
+          ./build/king_ckpt_info runs/vq.bin | tee runs/vq_info.txt
+          step=$(awk '/^step /{print $2}' runs/vq_info.txt)
+          echo "step=$step" >> "$GITHUB_OUTPUT"
+
+      - name: Save VQ progress
+        if: always() && hashFiles('runs/vq.bin') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: runs
+          key: king-ckpt-vq-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Resolve code cache key
+        id: codes
+        run: |
+          step=$(awk '/^step /{print $2}' runs/vq_info.txt)
+          manifest=$(sha1sum data/.manifest | cut -c1-12)
+          echo "key=king-codes-${manifest}-${step}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore VQ codes
+        id: codescache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/codes.u16
+            data/codes.meta
+            data/val_codes.u16
+            data/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Stage 1b - freeze codes
+        run: |
+          step=$(awk '/^step /{print $2}' runs/vq_info.txt)
+          imgs=$(( $(stat -c%s data/images.raw) / 4096 ))
+          if [ "$FRESH_CODES" = "1" ]; then
+            rm -f data/codes.u16 data/codes.meta
+          fi
+          have=0
+          if [ -s data/codes.u16 ] && [ -s data/codes.meta ] && [ "$(cat data/codes.meta)" = "$step" ]; then
+            have=$(( $(stat -c%s data/codes.u16) / 128 ))
+          fi
+          if [ "$have" -eq "$imgs" ]; then
+            echo "codes up to date: $imgs sprites at VQ step $step"
+          else
+            echo "dumping codes for $imgs sprites (was $have) at VQ step $step"
+            ./build/king_dump_codes --images data/images.raw --vq runs/vq.bin \
+              --out data/codes.u16 --meta data/codes.meta --threads "$THREADS"
+          fi
+          if [ ! -s data/val_codes.u16 ] || [ "$(cat data/val_codes.meta 2>/dev/null)" != "$step" ]; then
+            ./build/king_dump_codes --images data/val.raw --vq runs/vq.bin \
+              --out data/val_codes.u16 --meta data/val_codes.meta --threads "$THREADS"
+          fi
+          echo "CODES_OK=1" >> "$GITHUB_ENV"
+
+      - name: Save VQ codes
+        if: steps.codescache.outputs.cache-hit != 'true' && env.CODES_OK == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/codes.u16
+            data/codes.meta
+            data/val_codes.u16
+            data/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Stage 2 - MaskGIT LM
+        id: lm
+        run: |
+          elapsed=$(( $(date +%s) - START_EPOCH ))
+          remain=$(( JOB_MINUTES * 60 - elapsed - 900 ))
+          lm_min=$(( remain / 60 ))
+          if [ "$LM_MINUTES_IN" -gt 0 ] && [ "$LM_MINUTES_IN" -lt "$lm_min" ]; then
+            lm_min="$LM_MINUTES_IN"
+          fi
+          if [ "$lm_min" -lt 5 ]; then
+            echo "skipping LM: only ${lm_min} min left"
+            exit 0
+          fi
+          echo "training LM for $lm_min minutes"
+          ./build/king_train_lm \
+            --codes data/codes.u16 --captions data/captions.txt \
+            --bpe data/bpe.txt --vq runs/vq.bin \
+            --val-codes data/val_codes.u16 --val-captions data/val.txt \
+            --out runs/lm.bin --grid runs/lm_grid.png \
+            --batch 16 --steps 100000000 --minutes "$lm_min" \
+            --lr 3e-4 --wd 0.01 --cfg-drop 0.1 --t-txt 24 \
+            --d 128 --layers 4 --heads 4 --hidden 512 \
+            --save 250 --log 10 --val-every 500 --grid-every 500 \
+            --threads "$THREADS"
+          ./build/king_ckpt_info runs/lm.bin | tee runs/lm_info.txt
+
+      - name: Sample sprites
+        if: hashFiles('runs/lm.bin') != ''
+        run: |
+          mkdir -p runs/samples
+          ./build/king_generate \
+            --bpe data/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
+            --prompt "dragão|espada dourada|poção azul|mago roxo|escudo de prata|baú de tesouro|cavaleiro|estrela|a red dragon|a golden sword|a blue potion|a purple wizard" \
+            --n 2 --steps 12 --cfg 3.0 --temp 0.9 \
+            --out runs/samples.png --dir runs/samples --t-txt 24
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### King training"
+            echo ""
+            echo "- job budget: ${JOB_MINUTES} min, elapsed: $(( ($(date +%s) - START_EPOCH) / 60 )) min"
+            [ -s runs/vq_info.txt ] && echo "- VQ: $(tr '\n' ' ' < runs/vq_info.txt)"
+            [ -s runs/lm_info.txt ] && echo "- LM: $(tr '\n' ' ' < runs/lm_info.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -l runs || true
+
+      - name: Upload previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-${{ github.run_number }}
+          path: |
+            runs/*.png
+            runs/*.txt
+            runs/samples/*.png
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Save checkpoints
+        if: always() && (hashFiles('runs/vq.bin') != '' || hashFiles('runs/lm.bin') != '')
+        uses: actions/cache/save@v4
+        with:
+          path: runs
+          key: king-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}

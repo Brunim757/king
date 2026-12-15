@@ -96,6 +96,22 @@ int main() {
     std::vector<Param*> ps; A.params(ps);
     fails += check("attention", ps, fwd, loss, bwd);
   }
+  {  // Attention over a batch of independent sequences
+    const int T = 5, d = 8, h = 2, nseq = 3;
+    Attention A; A.init(d, h, rng);
+    std::vector<float> x(nseq * T * d), y(nseq * T * d), r(nseq * T * d),
+        dx(nseq * T * d);
+    fill(x, rng); fill(r, rng);
+    auto fwd = [&] { A.forward(x.data(), y.data(), T, nseq); };
+    auto loss = [&] {
+      double s = 0;
+      for (size_t i = 0; i < y.size(); ++i) s += y[i] * r[i];
+      return s;
+    };
+    auto bwd = [&] { A.backward(r.data(), dx.data(), T, nseq); };
+    std::vector<Param*> ps; A.params(ps);
+    fails += check("attn-batch", ps, fwd, loss, bwd);
+  }
   {  // Block
     const int T = 6, d = 8, h = 2, hid = 16;
     Block B; B.init(d, h, hid, rng);

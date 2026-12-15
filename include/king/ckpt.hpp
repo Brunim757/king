@@ -1,0 +1,174 @@
+#pragma once
+#include "king/nn.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace king {
+
+// One named parameter in a checkpoint.  The name is written to disk and checked
+// on load, so a model/config mismatch fails loudly instead of silently loading
+// weights into the wrong tensors.
+struct CkptEntry {
+  std::string name;
+  Param* p;
+};
+
+namespace ckpt_detail {
+
+inline void put_u32(std::vector<uint8_t>& b, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+inline void put_u64(std::vector<uint8_t>& b, uint64_t v) {
+  for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+inline void put_f32(std::vector<uint8_t>& b, float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  put_u32(b, u);
+}
+inline void put_str(std::vector<uint8_t>& b, const std::string& s) {
+  put_u32(b, static_cast<uint32_t>(s.size()));
+  b.insert(b.end(), s.begin(), s.end());
+}
+inline void put_vec(std::vector<uint8_t>& b, const std::vector<float>& v) {
+  b.reserve(b.size() + v.size() * 4);
+  for (float f : v) put_f32(b, f);
+}
+
+struct Reader {
+  const uint8_t* p;
+  size_t n, off = 0;
+  bool ok = true;
+
+  bool has(size_t k) {
+    if (!ok || off + k > n) {
+      ok = false;
+      return false;
+    }
+    return true;
+  }
+  uint32_t u32() {
+    if (!has(4)) return 0;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(p[off + i]) << (8 * i);
+    off += 4;
+    return v;
+  }
+  uint64_t u64() {
+    if (!has(8)) return 0;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[off + i]) << (8 * i);
+    off += 8;
+    return v;
+  }
+  float f32() {
+    const uint32_t u = u32();
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  }
+  std::string str() {
+    const uint32_t len = u32();
+    if (!has(len)) return {};
+    std::string s(reinterpret_cast<const char*>(p + off), len);
+    off += len;
+    return s;
+  }
+};
+
+}  // namespace ckpt_detail
+
+// Saves weights, optimizer moments (optionally) and a step counter atomically.
+inline bool save_ckpt(const std::string& path, const std::vector<CkptEntry>& ps,
+                      uint64_t step, const std::string& meta, bool with_opt) {
+  using namespace ckpt_detail;
+  std::vector<uint8_t> b;
+  const char magic[] = "KINGCKPT1\n";
+  b.insert(b.end(), magic, magic + 10);
+  put_u32(b, with_opt ? 1u : 0u);
+  put_u64(b, step);
+  put_str(b, meta);
+  put_u32(b, static_cast<uint32_t>(ps.size()));
+  for (const auto& e : ps) {
+    put_str(b, e.name);
+    put_u64(b, e.p->d.size());
+    put_vec(b, e.p->d);
+  }
+  if (with_opt) {
+    for (const auto& e : ps) put_vec(b, e.p->m);
+    for (const auto& e : ps) put_vec(b, e.p->v);
+  }
+
+  const std::string tmp = path + ".tmp";
+  FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+  std::fclose(f);
+  if (!ok) {
+    std::remove(tmp.c_str());
+    return false;
+  }
+  return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+inline bool load_ckpt(const std::string& path, const std::vector<CkptEntry>& ps,
+                      uint64_t* step, std::string* meta, bool with_opt) {
+  using namespace ckpt_detail;
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::fseek(f, 0, SEEK_END);
+  const long sz = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  if (sz <= 0) {
+    std::fclose(f);
+    return false;
+  }
+  std::vector<uint8_t> b(static_cast<size_t>(sz));
+  const size_t got = std::fread(b.data(), 1, b.size(), f);
+  std::fclose(f);
+  if (got != b.size()) return false;
+
+  Reader r{b.data(), b.size()};
+  const char magic[] = "KINGCKPT1\n";
+  if (!r.has(10) || std::memcmp(r.p, magic, 10) != 0) {
+    std::fprintf(stderr, "ckpt: bad magic in %s\n", path.c_str());
+    return false;
+  }
+  r.off += 10;
+  const uint32_t has_opt = r.u32();
+  const uint64_t st = r.u64();
+  const std::string m = r.str();
+  const uint32_t n = r.u32();
+  if (!r.ok || n != ps.size()) {
+    std::fprintf(stderr, "ckpt: %s has %u params, model expects %zu\n",
+                 path.c_str(), n, ps.size());
+    return false;
+  }
+  for (const auto& e : ps) {
+    const std::string name = r.str();
+    const uint64_t cnt = r.u64();
+    if (!r.ok || name != e.name || cnt != e.p->d.size()) {
+      std::fprintf(stderr, "ckpt: param mismatch '%s' (%llu) vs '%s' (%zu)\n",
+                   name.c_str(), static_cast<unsigned long long>(cnt), e.name.c_str(),
+                   e.p->d.size());
+      return false;
+    }
+    for (auto& v : e.p->d) v = r.f32();
+    if (!r.ok) return false;
+  }
+  if (has_opt && with_opt) {
+    for (const auto& e : ps)
+      for (auto& v : e.p->m) v = r.f32();
+    for (const auto& e : ps)
+      for (auto& v : e.p->v) v = r.f32();
+  }
+  if (!r.ok) return false;
+  if (step) *step = st;
+  if (meta) *meta = m;
+  return true;
+}
+
+}  // namespace king

@@ -28,4 +28,18 @@ bool save_png(const std::string& path, const Image& img);
 // Read a raw RGBA buffer produced by scripts/fetch_data.py.
 bool load_raw_rgba(const std::string& path, int w, int h, Image& img);
 
+// Convert a float RGBA buffer in [-1,1] (model output) to 8-bit RGBA.  Pixel
+// art uses hard alpha, so alpha is thresholded at `alpha_cut` (0..255); pass
+// alpha_cut < 0 to keep the soft value.
+Image rgba_from_floats(const std::vector<float>& f, int w, int h,
+                       int alpha_cut = 128);
+
+// Nearest-neighbour upscale, for readable previews.
+Image upscale(const Image& src, int factor);
+
+// Contact sheet: `imgs` laid out in `cols` columns, each cell `scale`-times
+// larger.  Cells are separated by a 1px dark border.
+bool save_grid(const std::string& path, const std::vector<Image>& imgs, int cols,
+               int scale);
+
 }  // namespace king

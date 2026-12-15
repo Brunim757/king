@@ -1,0 +1,214 @@
+#include "king/vq.hpp"
+
+#include <cmath>
+#include <cstring>
+
+namespace king {
+
+void VQVAE::init(Rng& rng) {
+  const int H1 = size / 2, H2 = size / 4;
+  L = H2;
+  e1.init(in_ch, enc, 4, 2, 1, rng);  // 32 -> 16
+  e2.init(enc, enc, 4, 2, 1, rng);    // 16 -> 8
+  e3.init(enc, D, 3, 1, 1, rng);      // 8 -> 8, D channels
+  d1.init(D, enc, 3, 1, 1, rng);
+  d2.init(enc, enc, 4, 2, 1, rng);    // 8 -> 16
+  d3.init(enc, in_ch, 4, 2, 1, rng);  // 16 -> 32
+  // Codes live in the same space as encoder outputs but are not weight-decayed.
+  code.init(static_cast<size_t>(K) * D, 2.f / std::sqrt(static_cast<float>(D)),
+            rng, false);
+  hits.assign(K, 0);
+  seen_buf.assign(K, 0);
+  (void)H1;
+  (void)H2;
+}
+
+void VQVAE::params(std::vector<Param*>& ps) {
+  e1.params(ps);
+  e2.params(ps);
+  e3.params(ps);
+  d1.params(ps);
+  d2.params(ps);
+  d3.params(ps);
+  ps.push_back(&code);
+}
+
+void VQVAE::encode(const float* img) {
+  const int H1 = size / 2, H2 = size / 4;
+  o1.resize(static_cast<size_t>(enc) * H1 * H1);
+  h1.resize(o1.size());
+  o2.resize(static_cast<size_t>(enc) * H2 * H2);
+  h2.resize(o2.size());
+  ze.resize(static_cast<size_t>(D) * H2 * H2);
+
+  e1.forward(img, size, size, o1.data());
+  for (size_t i = 0; i < o1.size(); ++i) h1[i] = relu(o1[i]);
+  e2.forward(h1.data(), H1, H1, o2.data());
+  for (size_t i = 0; i < o2.size(); ++i) h2[i] = relu(o2[i]);
+  e3.forward(h2.data(), H2, H2, ze.data());
+}
+
+void VQVAE::quantize() {
+  const int P = L * L;
+  idx.assign(P, 0);
+  zq.assign(static_cast<size_t>(D) * P, 0.f);
+  for (int p = 0; p < P; ++p) {
+    int best = 0;
+    float best_d = 1e30f;
+    const float* zp = &ze[static_cast<size_t>(p) * D];
+    for (int k = 0; k < K; ++k) {
+      const float* ck = &code.d[static_cast<size_t>(k) * D];
+      float d = 0;
+      for (int c = 0; c < D; ++c) {
+        const float t = zp[c] - ck[c];
+        d += t * t;
+      }
+      if (d < best_d) {
+        best_d = d;
+        best = k;
+      }
+    }
+    idx[p] = best;
+    if (count_hits) ++hits[best];
+    const float* ck = &code.d[static_cast<size_t>(best) * D];
+    for (int c = 0; c < D; ++c) zq[static_cast<size_t>(p) * D + c] = ck[c];
+  }
+}
+
+void VQVAE::decode(const std::vector<float>& zq_in, std::vector<float>& out) {
+  const int H1 = size / 2, H2 = size / 4;
+  p1.resize(static_cast<size_t>(enc) * H2 * H2);
+  q1.resize(p1.size());
+  p2.resize(static_cast<size_t>(enc) * H1 * H1);
+  q2.resize(p2.size());
+  p3.resize(static_cast<size_t>(in_ch) * size * size);
+  rec.resize(p3.size());
+
+  d1.forward(zq_in.data(), H2, H2, p1.data());
+  for (size_t i = 0; i < p1.size(); ++i) q1[i] = relu(p1[i]);
+  d2.forward(q1.data(), H2, H2, p2.data());
+  for (size_t i = 0; i < p2.size(); ++i) q2[i] = relu(p2[i]);
+  d3.forward(q2.data(), H1, H1, p3.data());
+  for (size_t i = 0; i < p3.size(); ++i) rec[i] = std::tanh(p3[i]);
+  out = rec;
+}
+
+VQStats VQVAE::train_one(const float* img, float beta) {
+  const int P = L * L;
+  const int Nz = P * D;
+  const float Npix = static_cast<float>(in_ch) * size * size;
+
+  encode(img);
+  quantize();
+  decode(zq, rec);
+
+  VQStats st;
+
+  // L1 reconstruction.  d|e|/de = sign(e); then through tanh.
+  std::vector<float> dp3(rec.size());
+  double l1 = 0;
+  for (size_t i = 0; i < rec.size(); ++i) {
+    const float t = rec[i];
+    const float e = t - img[i];
+    l1 += std::fabs(e);
+    const float s = e > 0.f ? 1.f : (e < 0.f ? -1.f : 0.f);
+    dp3[i] = s * (1.f - t * t) / Npix;
+  }
+  st.recon = static_cast<float>(l1 / rec.size());
+
+  std::vector<float> dd2, dd1, dzq;
+  dd2.resize(p2.size());
+  d3.backward(dp3.data(), dd2.data());
+  for (size_t i = 0; i < dd2.size(); ++i) dd2[i] *= drelu(p2[i]);
+  dd1.resize(p1.size());
+  d2.backward(dd2.data(), dd1.data());
+  for (size_t i = 0; i < dd1.size(); ++i) dd1[i] *= drelu(p1[i]);
+  dzq.resize(ze.size());
+  d1.backward(dd1.data(), dzq.data());
+
+  // Quantization: straight-through + commitment + codebook losses.
+  std::vector<float> dze(ze.size());
+  const float beta2 = 2.f * beta / static_cast<float>(Nz);
+  const float cb2 = 2.f / static_cast<float>(Nz);
+  double vq_sum = 0;
+  for (int p = 0; p < P; ++p) {
+    const int k = idx[p];
+    float* cg = &code.g[static_cast<size_t>(k) * D];
+    const float* ck = &code.d[static_cast<size_t>(k) * D];
+    for (int c = 0; c < D; ++c) {
+      const size_t at = static_cast<size_t>(p) * D + c;
+      const float diff = ze[at] - zq[at];
+      vq_sum += static_cast<double>(diff) * diff;
+      dze[at] = dzq[at] + beta2 * diff;
+      cg[c] += cb2 * (ck[c] - ze[at]);
+    }
+  }
+  st.vq = static_cast<float>(vq_sum / Nz);
+  st.commit = beta * st.vq;
+
+  std::vector<float> dh2(h2.size()), dh1(h1.size());
+  e3.backward(dze.data(), dh2.data());
+  for (size_t i = 0; i < dh2.size(); ++i) dh2[i] *= drelu(o2[i]);
+  e2.backward(dh2.data(), dh1.data());
+  for (size_t i = 0; i < dh1.size(); ++i) dh1[i] *= drelu(o1[i]);
+  e1.backward(dh1.data(), nullptr);
+
+  st.unique = 0;
+  std::fill(seen_buf.begin(), seen_buf.end(), 0);
+  for (int p = 0; p < P; ++p)
+    if (!seen_buf[idx[p]]) {
+      seen_buf[idx[p]] = 1;
+      ++st.unique;
+    }
+  return st;
+}
+
+float VQVAE::eval_one(const float* img) {
+  const bool ch = count_hits;
+  count_hits = false;
+  encode(img);
+  quantize();
+  decode(zq, rec);
+  count_hits = ch;
+  double l1 = 0;
+  for (size_t i = 0; i < rec.size(); ++i) l1 += std::fabs(rec[i] - img[i]);
+  return static_cast<float>(l1 / rec.size());
+}
+
+void VQVAE::decode_codes(const std::vector<int>& codes, std::vector<float>& out) {
+  const int P = L * L;
+  std::vector<float> z(static_cast<size_t>(D) * P, 0.f);
+  for (int p = 0; p < P && p < static_cast<int>(codes.size()); ++p) {
+    const int k = codes[p] < 0 ? 0 : (codes[p] >= K ? K - 1 : codes[p]);
+    const float* ck = &code.d[static_cast<size_t>(k) * D];
+    for (int c = 0; c < D; ++c) z[static_cast<size_t>(p) * D + c] = ck[c];
+  }
+  decode(z, out);
+}
+
+float VQVAE::perplexity() const {
+  double sum = 0;
+  for (int h : hits) sum += h;
+  if (sum <= 0) return 0.f;
+  double ent = 0;
+  for (int h : hits)
+    if (h > 0) {
+      const double p = h / sum;
+      ent -= p * std::log(p);
+    }
+  return static_cast<float>(std::exp(ent));
+}
+
+void VQVAE::reset_hits() { std::fill(hits.begin(), hits.end(), 0); }
+
+std::vector<CkptEntry> vq_entries(VQVAE& m) {
+  return {
+      {"e1.w", &m.e1.w}, {"e1.b", &m.e1.b}, {"e2.w", &m.e2.w},
+      {"e2.b", &m.e2.b}, {"e3.w", &m.e3.w}, {"e3.b", &m.e3.b},
+      {"d1.w", &m.d1.w}, {"d1.b", &m.d1.b}, {"d2.w", &m.d2.w},
+      {"d2.b", &m.d2.b}, {"d3.w", &m.d3.w}, {"d3.b", &m.d3.b},
+      {"code", &m.code},
+  };
+}
+
+}  // namespace king

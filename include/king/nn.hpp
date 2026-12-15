@@ -1,8 +1,10 @@
 #pragma once
 #include "king/common.hpp"
+#include "king/gemm.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace king {
@@ -60,18 +62,16 @@ struct AdamW {
 };
 
 // ---------------------------------------------------------------------------
-// Elementwise
+// Activations.  ReLU throughout: branch-free, vectorises, and avoids the cost
+// of erf/tanh calls in the inner loops (which dominate on CPU).
 // ---------------------------------------------------------------------------
-inline float gelu(float x) {
-  return 0.5f * x * (1.f + std::erf(x * 0.70710678f));
-}
-inline float dgelu(float x) {
-  const float c = 0.70710678f;
-  const float pdf = 0.39894228f * std::exp(-0.5f * x * x);
-  return 0.5f * (1.f + std::erf(x * c)) + x * pdf;
-}
+inline float relu(float x) { return x > 0.f ? x : 0.f; }
+inline float drelu(float x) { return x > 0.f ? 1.f : 0.f; }
+inline float sigmoidf(float x) { return 1.f / (1.f + std::exp(-x)); }
 
-// y = x @ W^T + b, x:[n,in], W:[out,in]
+// ---------------------------------------------------------------------------
+// Linear: y = x @ W^T + b, x:[n,in], W:[out,in]
+// ---------------------------------------------------------------------------
 struct Linear {
   int in = 0, out = 0;
   Param w, b;
@@ -86,34 +86,19 @@ struct Linear {
   }
   void forward(const float* xin, float* y, int n) {
     x.assign(xin, xin + static_cast<size_t>(n) * in);
+    gemm_nt(xin, w.d.data(), y, n, out, in, false);
     for (int r = 0; r < n; ++r) {
-      const float* xr = xin + static_cast<size_t>(r) * in;
       float* yr = y + static_cast<size_t>(r) * out;
-      for (int o = 0; o < out; ++o) {
-        float s = b.d[o];
-        const float* wr = &w.d[static_cast<size_t>(o) * in];
-        for (int i = 0; i < in; ++i) s += wr[i] * xr[i];
-        yr[o] = s;
-      }
+      for (int o = 0; o < out; ++o) yr[o] += b.d[o];
     }
   }
   void backward(const float* dy, float* dx, int n) {
-    if (dx) std::fill(dx, dx + static_cast<size_t>(n) * in, 0.f);
+    gemm_tn(dy, x.data(), w.g.data(), out, in, n, true);
     for (int r = 0; r < n; ++r) {
-      const float* xr = &x[static_cast<size_t>(r) * in];
       const float* dyr = dy + static_cast<size_t>(r) * out;
-      for (int o = 0; o < out; ++o) {
-        const float go = dyr[o];
-        if (go == 0.f) continue;
-        b.g[o] += go;
-        float* wg = &w.g[static_cast<size_t>(o) * in];
-        const float* wr = &w.d[static_cast<size_t>(o) * in];
-        for (int i = 0; i < in; ++i) {
-          wg[i] += go * xr[i];
-          if (dx) dx[static_cast<size_t>(r) * in + i] += wr[i] * go;
-        }
-      }
+      for (int o = 0; o < out; ++o) b.g[o] += dyr[o];
     }
+    if (dx) gemm_nn(dy, w.d.data(), dx, n, in, out, false);
   }
   void params(std::vector<Param*>& ps) {
     ps.push_back(&w);
@@ -121,12 +106,13 @@ struct Linear {
   }
 };
 
+// ---------------------------------------------------------------------------
 // LayerNorm over the last dim.  x:[n,d]
+// ---------------------------------------------------------------------------
 struct LayerNorm {
   int d = 0;
   Param g, b;
-  std::vector<float> xhat;
-  std::vector<float> rstd;
+  std::vector<float> xhat, rstd;
 
   void init(int d_, Rng& rng) {
     d = d_;
@@ -151,9 +137,10 @@ struct LayerNorm {
       var /= d;
       const float rs = 1.f / std::sqrt(var + 1e-6f);
       rstd[r] = rs;
+      float* yr = y + static_cast<size_t>(r) * d;
       for (int i = 0; i < d; ++i) {
         hr[i] = (xr[i] - mean) * rs;
-        y[static_cast<size_t>(r) * d + i] = hr[i] * g.d[i] + b.d[i];
+        yr[i] = hr[i] * g.d[i] + b.d[i];
       }
     }
   }
@@ -184,12 +171,14 @@ struct LayerNorm {
   }
 };
 
-// Full (bidirectional) multi-head self-attention.  x:[T,d]
+// ---------------------------------------------------------------------------
+// Full (bidirectional) multi-head self-attention over `nseq` independent
+// sequences of length T.  x:[nseq*T, d]
+// ---------------------------------------------------------------------------
 struct Attention {
   int d = 0, h = 0, hd = 0;
   Linear qkv, proj;
-  std::vector<float> q, k, v, att, ctx;
-  int T = 0;
+  std::vector<float> q, k, v, qkv_out, att, ctx, dqkv;
 
   void init(int d_, int h_, Rng& rng) {
     d = d_;
@@ -198,100 +187,115 @@ struct Attention {
     qkv.init(d, 3 * d, rng);
     proj.init(d, d, rng);
   }
-  void forward(const float* x, float* y, int T_) {
-    T = T_;
-    std::vector<float> qkv_out(static_cast<size_t>(T) * 3 * d);
-    qkv.forward(x, qkv_out.data(), T);
-    q.resize(static_cast<size_t>(T) * d);
-    k.resize(static_cast<size_t>(T) * d);
-    v.resize(static_cast<size_t>(T) * d);
-    for (int t = 0; t < T; ++t) {
+  void forward(const float* x, float* y, int T, int nseq = 1) {
+    const int n = nseq * T;
+    qkv_out.resize(static_cast<size_t>(n) * 3 * d);
+    qkv.forward(x, qkv_out.data(), n);
+    q.resize(static_cast<size_t>(n) * d);
+    k.resize(static_cast<size_t>(n) * d);
+    v.resize(static_cast<size_t>(n) * d);
+    for (int t = 0; t < n; ++t) {
+      const float* src = &qkv_out[static_cast<size_t>(t) * 3 * d];
       for (int i = 0; i < d; ++i) {
-        q[static_cast<size_t>(t) * d + i] = qkv_out[static_cast<size_t>(t) * 3 * d + i];
-        k[static_cast<size_t>(t) * d + i] = qkv_out[static_cast<size_t>(t) * 3 * d + d + i];
-        v[static_cast<size_t>(t) * d + i] = qkv_out[static_cast<size_t>(t) * 3 * d + 2 * d + i];
+        q[static_cast<size_t>(t) * d + i] = src[i];
+        k[static_cast<size_t>(t) * d + i] = src[d + i];
+        v[static_cast<size_t>(t) * d + i] = src[2 * d + i];
       }
     }
-    att.assign(static_cast<size_t>(h) * T * T, 0.f);
-    ctx.assign(static_cast<size_t>(T) * d, 0.f);
+    att.assign(static_cast<size_t>(nseq) * h * T * T, 0.f);
+    ctx.assign(static_cast<size_t>(n) * d, 0.f);
     const float scale = 1.f / std::sqrt(static_cast<float>(hd));
-    for (int hh = 0; hh < h; ++hh) {
-      for (int t = 0; t < T; ++t) {
-        float* ar = &att[(static_cast<size_t>(hh) * T + t) * T];
-        float maxv = -1e30f;
-        for (int s = 0; s < T; ++s) {
-          float dot = 0;
-          for (int i = 0; i < hd; ++i)
-            dot += q[static_cast<size_t>(t) * d + hh * hd + i] *
-                   k[static_cast<size_t>(s) * d + hh * hd + i];
-          ar[s] = dot * scale;
-          maxv = std::max(maxv, ar[s]);
-        }
-        float sum = 0;
-        for (int s = 0; s < T; ++s) {
-          ar[s] = std::exp(ar[s] - maxv);
-          sum += ar[s];
-        }
-        const float inv = 1.f / sum;
-        for (int s = 0; s < T; ++s) ar[s] *= inv;
-      }
-      for (int t = 0; t < T; ++t)
-        for (int i = 0; i < hd; ++i) {
-          float acc = 0;
-          for (int s = 0; s < T; ++s)
-            acc += att[(static_cast<size_t>(hh) * T + t) * T + s] *
-                   v[static_cast<size_t>(s) * d + hh * hd + i];
-          ctx[static_cast<size_t>(t) * d + hh * hd + i] = acc;
-        }
-    }
-    proj.forward(ctx.data(), y, T);
-  }
-  void backward(const float* dy, float* dx, int T_) {
-    T = T_;
-    std::vector<float> dctx(static_cast<size_t>(T) * d);
-    proj.backward(dy, dctx.data(), T);
-    std::vector<float> dq(static_cast<size_t>(T) * d, 0.f);
-    std::vector<float> dk(static_cast<size_t>(T) * d, 0.f);
-    std::vector<float> dv(static_cast<size_t>(T) * d, 0.f);
-    const float scale = 1.f / std::sqrt(static_cast<float>(hd));
-    for (int hh = 0; hh < h; ++hh) {
-      for (int t = 0; t < T; ++t) {
-        const float* ar = &att[(static_cast<size_t>(hh) * T + t) * T];
-        // dAtt[t,s] = sum_i dctx[t,i] * V[s,i]
-        std::vector<float> datt(T, 0.f);
-        for (int s = 0; s < T; ++s) {
-          float acc = 0;
-          for (int i = 0; i < hd; ++i)
-            acc += dctx[static_cast<size_t>(t) * d + hh * hd + i] *
-                   v[static_cast<size_t>(s) * d + hh * hd + i];
-          datt[s] = acc;
-        }
-        float dot = 0;
-        for (int s = 0; s < T; ++s) dot += ar[s] * datt[s];
-        for (int s = 0; s < T; ++s) {
-          const float ds = ar[s] * (datt[s] - dot) * scale;
-          for (int i = 0; i < hd; ++i) {
-            dq[static_cast<size_t>(t) * d + hh * hd + i] +=
-                ds * k[static_cast<size_t>(s) * d + hh * hd + i];
-            dk[static_cast<size_t>(s) * d + hh * hd + i] +=
-                ds * q[static_cast<size_t>(t) * d + hh * hd + i];
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if (nseq > 1)
+#endif
+    for (int s = 0; s < nseq; ++s)
+      for (int hh = 0; hh < h; ++hh) {
+        float* a = &att[(static_cast<size_t>(s) * h + hh) * T * T];
+        for (int t = 0; t < T; ++t) {
+          float* ar = a + static_cast<size_t>(t) * T;
+          const float* qt = &q[(static_cast<size_t>(s) * T + t) * d + hh * hd];
+          float maxv = -1e30f;
+          for (int u = 0; u < T; ++u) {
+            const float* kt =
+                &k[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            float dot = 0;
+            for (int i = 0; i < hd; ++i) dot += qt[i] * kt[i];
+            dot *= scale;
+            ar[u] = dot;
+            maxv = std::max(maxv, dot);
+          }
+          float sum = 0;
+          for (int u = 0; u < T; ++u) {
+            ar[u] = std::exp(ar[u] - maxv);
+            sum += ar[u];
+          }
+          const float inv = 1.f / sum;
+          for (int u = 0; u < T; ++u) ar[u] *= inv;
+          float* ct = &ctx[(static_cast<size_t>(s) * T + t) * d + hh * hd];
+          for (int u = 0; u < T; ++u) {
+            const float au = ar[u];
+            const float* vt =
+                &v[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            for (int i = 0; i < hd; ++i) ct[i] += au * vt[i];
           }
         }
-        for (int s = 0; s < T; ++s)
-          for (int i = 0; i < hd; ++i)
-            dv[static_cast<size_t>(s) * d + hh * hd + i] +=
-                ar[s] * dctx[static_cast<size_t>(t) * d + hh * hd + i];
       }
-    }
-    std::vector<float> dqkv(static_cast<size_t>(T) * 3 * d, 0.f);
-    for (int t = 0; t < T; ++t) {
+    proj.forward(ctx.data(), y, n);
+  }
+  void backward(const float* dy, float* dx, int T, int nseq = 1) {
+    const int n = nseq * T;
+    std::vector<float> dctx(static_cast<size_t>(n) * d);
+    proj.backward(dy, dctx.data(), n);
+    std::vector<float> dq(static_cast<size_t>(n) * d, 0.f);
+    std::vector<float> dk(static_cast<size_t>(n) * d, 0.f);
+    std::vector<float> dv(static_cast<size_t>(n) * d, 0.f);
+    const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if (nseq > 1)
+#endif
+    for (int s = 0; s < nseq; ++s)
+      for (int hh = 0; hh < h; ++hh) {
+        const float* a = &att[(static_cast<size_t>(s) * h + hh) * T * T];
+        std::vector<float> datt(T);
+        for (int t = 0; t < T; ++t) {
+          const float* ar = a + static_cast<size_t>(t) * T;
+          const float* dct = &dctx[(static_cast<size_t>(s) * T + t) * d + hh * hd];
+          for (int u = 0; u < T; ++u) {
+            const float* vt =
+                &v[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            float acc = 0;
+            for (int i = 0; i < hd; ++i) acc += dct[i] * vt[i];
+            datt[u] = acc;
+          }
+          float dot = 0;
+          for (int u = 0; u < T; ++u) dot += ar[u] * datt[u];
+          float* dqt = &dq[(static_cast<size_t>(s) * T + t) * d + hh * hd];
+          const float* qt = &q[(static_cast<size_t>(s) * T + t) * d + hh * hd];
+          for (int u = 0; u < T; ++u) {
+            const float ds = ar[u] * (datt[u] - dot) * scale;
+            const float* kt =
+                &k[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            const float* vt =
+                &v[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            float* dkt = &dk[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            float* dvt = &dv[(static_cast<size_t>(s) * T + u) * d + hh * hd];
+            for (int i = 0; i < hd; ++i) {
+              dqt[i] += ds * kt[i];
+              dkt[i] += ds * qt[i];
+              dvt[i] += ar[u] * dct[i];
+            }
+          }
+        }
+      }
+    dqkv.assign(static_cast<size_t>(n) * 3 * d, 0.f);
+    for (int t = 0; t < n; ++t)
       for (int i = 0; i < d; ++i) {
         dqkv[static_cast<size_t>(t) * 3 * d + i] = dq[static_cast<size_t>(t) * d + i];
         dqkv[static_cast<size_t>(t) * 3 * d + d + i] = dk[static_cast<size_t>(t) * d + i];
-        dqkv[static_cast<size_t>(t) * 3 * d + 2 * d + i] = dv[static_cast<size_t>(t) * d + i];
+        dqkv[static_cast<size_t>(t) * 3 * d + 2 * d + i] =
+            dv[static_cast<size_t>(t) * d + i];
       }
-    }
-    qkv.backward(dqkv.data(), dx, T);
+    qkv.backward(dqkv.data(), dx, n);
   }
   void params(std::vector<Param*>& ps) {
     qkv.params(ps);
@@ -299,10 +303,12 @@ struct Attention {
   }
 };
 
-// GELU MLP: d -> hidden -> d
+// ---------------------------------------------------------------------------
+// ReLU MLP: d -> hidden -> d
+// ---------------------------------------------------------------------------
 struct MLP {
   Linear fc1, fc2;
-  std::vector<float> hid, pre;
+  std::vector<float> pre, hid;
 
   void init(int d, int hidden, Rng& rng) {
     fc1.init(d, hidden, rng);
@@ -310,15 +316,15 @@ struct MLP {
   }
   void forward(const float* x, float* y, int n) {
     pre.resize(static_cast<size_t>(n) * fc1.out);
-    hid.resize(static_cast<size_t>(n) * fc1.out);
+    hid.resize(pre.size());
     fc1.forward(x, pre.data(), n);
-    for (size_t i = 0; i < hid.size(); ++i) hid[i] = gelu(pre[i]);
+    for (size_t i = 0; i < hid.size(); ++i) hid[i] = relu(pre[i]);
     fc2.forward(hid.data(), y, n);
   }
   void backward(const float* dy, float* dx, int n) {
     std::vector<float> dhid(static_cast<size_t>(n) * fc2.in);
     fc2.backward(dy, dhid.data(), n);
-    for (size_t i = 0; i < dhid.size(); ++i) dhid[i] *= dgelu(pre[i]);
+    for (size_t i = 0; i < dhid.size(); ++i) dhid[i] *= drelu(pre[i]);
     fc1.backward(dhid.data(), dx, n);
   }
   void params(std::vector<Param*>& ps) {
@@ -340,31 +346,33 @@ struct Block {
     attn.init(d, heads, rng);
     mlp.init(d, hidden, rng);
   }
-  void forward(const float* x, float* y, int T) {
-    h1.resize(static_cast<size_t>(T) * attn.d);
-    a.resize(static_cast<size_t>(T) * attn.d);
-    h2.resize(static_cast<size_t>(T) * attn.d);
-    m.resize(static_cast<size_t>(T) * attn.d);
-    ln1.forward(x, h1.data(), T);
-    attn.forward(h1.data(), a.data(), T);
-    for (int i = 0; i < T * attn.d; ++i) h2[i] = x[i] + a[i];
-    ln2.forward(h2.data(), m.data(), T);
-    mlp.forward(m.data(), y, T);
-    for (int i = 0; i < T * attn.d; ++i) y[i] += h2[i];
+  void forward(const float* x, float* y, int T, int nseq = 1) {
+    const int n = nseq * T;
+    h1.resize(static_cast<size_t>(n) * attn.d);
+    a.resize(h1.size());
+    h2.resize(h1.size());
+    m.resize(h1.size());
+    ln1.forward(x, h1.data(), n);
+    attn.forward(h1.data(), a.data(), T, nseq);
+    for (int i = 0; i < n * attn.d; ++i) h2[i] = x[i] + a[i];
+    ln2.forward(h2.data(), m.data(), n);
+    mlp.forward(m.data(), y, n);
+    for (int i = 0; i < n * attn.d; ++i) y[i] += h2[i];
   }
-  void backward(const float* dy, float* dx, int T) {
-    // y = h2 + mlp(ln2(h2)); h2 = x + attn(ln1(x))
-    std::vector<float> dh2(dy, dy + static_cast<size_t>(T) * attn.d);
-    std::vector<float> dln2(static_cast<size_t>(T) * attn.d);
-    mlp.backward(dy, dln2.data(), T);
-    std::vector<float> dh2b(static_cast<size_t>(T) * attn.d);
-    ln2.backward(dln2.data(), dh2b.data(), T);
-    for (int i = 0; i < T * attn.d; ++i) dh2[i] += dh2b[i];
-    std::vector<float> dln1(static_cast<size_t>(T) * attn.d);
-    std::vector<float> dattn(static_cast<size_t>(T) * attn.d);
-    attn.backward(dh2.data(), dattn.data(), T);
-    ln1.backward(dattn.data(), dln1.data(), T);
-    for (int i = 0; i < T * attn.d; ++i) dx[i] = dh2[i] + dln1[i];
+  void backward(const float* dy, float* dx, int T, int nseq = 1) {
+    const int n = nseq * T;
+    const int dn = n * attn.d;
+    std::vector<float> dh2(dy, dy + dn);
+    std::vector<float> dln2(dn);
+    mlp.backward(dy, dln2.data(), n);
+    std::vector<float> dh2b(dn);
+    ln2.backward(dln2.data(), dh2b.data(), n);
+    for (int i = 0; i < dn; ++i) dh2[i] += dh2b[i];
+    std::vector<float> dln1(dn);
+    std::vector<float> dattn(dn);
+    attn.backward(dh2.data(), dattn.data(), T, nseq);
+    ln1.backward(dattn.data(), dln1.data(), n);
+    for (int i = 0; i < dn; ++i) dx[i] = dh2[i] + dln1[i];
   }
   void params(std::vector<Param*>& ps) {
     ln1.params(ps);
@@ -375,73 +383,90 @@ struct Block {
 };
 
 // ---------------------------------------------------------------------------
-// Convolutions (per-sample; gradients accumulate)
+// Convolutions, channel-last (NHWC), implemented as im2col + GEMM.
 // ---------------------------------------------------------------------------
 struct Conv2d {
   int cin = 0, cout = 0, k = 0, s = 1, p = 0;
   int H = 0, W = 0, Ho = 0, Wo = 0;
-  Param w, b;
-  std::vector<float> x;
+  Param w, b;  // w: [cin*k*k][cout]
+  std::vector<float> x;     // cached input [H*W*cin]
+  std::vector<float> cols;  // [Ho*Wo][cin*k*k]
 
   void init(int cin_, int cout_, int k_, int s_, int p_, Rng& rng) {
-    cin = cin_; cout = cout_; k = k_; s = s_; p = p_;
+    cin = cin_;
+    cout = cout_;
+    k = k_;
+    s = s_;
+    p = p_;
     const float std = 1.f / std::sqrt(static_cast<float>(cin * k * k));
     w.init(static_cast<size_t>(cout) * cin * k * k, std, rng, true);
     b.init(cout, 0.f, rng, false);
   }
+  int kred() const { return cin * k * k; }
+
   void forward(const float* xin, int H_, int W_, float* y) {
-    H = H_; W = W_;
+    H = H_;
+    W = W_;
     Ho = (H + 2 * p - k) / s + 1;
     Wo = (W + 2 * p - k) / s + 1;
-    x.assign(xin, xin + static_cast<size_t>(cin) * H * W);
-    for (int co = 0; co < cout; ++co) {
-      const float* wc = &w.d[static_cast<size_t>(co) * cin * k * k];
-      for (int ho = 0; ho < Ho; ++ho)
-        for (int wo = 0; wo < Wo; ++wo) {
-          float acc = b.d[co];
-          for (int ci = 0; ci < cin; ++ci) {
-            const float* xc = &x[static_cast<size_t>(ci) * H * W];
-            const float* wci = &wc[static_cast<size_t>(ci) * k * k];
-            for (int kh = 0; kh < k; ++kh)
-              for (int kw = 0; kw < k; ++kw) {
-                const int hi = ho * s - p + kh;
-                const int wi = wo * s - p + kw;
-                if (hi >= 0 && hi < H && wi >= 0 && wi < W)
-                  acc += xc[hi * W + wi] * wci[kh * k + kw];
-              }
+    const int K = kred();
+    const int M = Ho * Wo;
+    x.assign(xin, xin + static_cast<size_t>(H) * W * cin);
+    cols.resize(static_cast<size_t>(M) * K);
+
+    for (int ho = 0; ho < Ho; ++ho) {
+      const int h0 = ho * s - p;
+      for (int wo = 0; wo < Wo; ++wo) {
+        const int w0 = wo * s - p;
+        float* dst = &cols[(static_cast<size_t>(ho) * Wo + wo) * K];
+        for (int ci = 0; ci < cin; ++ci)
+          for (int kh = 0; kh < k; ++kh) {
+            const int hi = h0 + kh;
+            for (int kw = 0; kw < k; ++kw) {
+              const int wi = w0 + kw;
+              *dst++ = (hi >= 0 && hi < H && wi >= 0 && wi < W)
+                           ? x[(static_cast<size_t>(hi) * W + wi) * cin + ci]
+                           : 0.f;
+            }
           }
-          y[(static_cast<size_t>(co) * Ho + ho) * Wo + wo] = acc;
-        }
+      }
+    }
+
+    gemm_nn(cols.data(), w.d.data(), y, M, cout, K, false);
+    for (int m = 0; m < M; ++m) {
+      float* yr = y + static_cast<size_t>(m) * cout;
+      for (int co = 0; co < cout; ++co) yr[co] += b.d[co];
     }
   }
+
   void backward(const float* dy, float* dx) {
-    if (dx) std::fill(dx, dx + static_cast<size_t>(cin) * H * W, 0.f);
-    for (int co = 0; co < cout; ++co) {
-      float* wc = &w.g[static_cast<size_t>(co) * cin * k * k];
-      for (int ho = 0; ho < Ho; ++ho)
-        for (int wo = 0; wo < Wo; ++wo) {
-          const float go = dy[(static_cast<size_t>(co) * Ho + ho) * Wo + wo];
-          if (go == 0.f) continue;
-          b.g[co] += go;
-          for (int ci = 0; ci < cin; ++ci) {
-            const float* xc = &x[static_cast<size_t>(ci) * H * W];
-            float* wci = &wc[static_cast<size_t>(ci) * k * k];
-            for (int kh = 0; kh < k; ++kh)
-              for (int kw = 0; kw < k; ++kw) {
-                const int hi = ho * s - p + kh;
-                const int wi = wo * s - p + kw;
-                if (hi >= 0 && hi < H && wi >= 0 && wi < W) {
-                  wci[kh * k + kw] += go * xc[hi * W + wi];
-                  if (dx) {
-                    const float* wci_d = &w.d[static_cast<size_t>(co) * cin * k * k +
-                                              static_cast<size_t>(ci) * k * k];
-                    dx[(static_cast<size_t>(ci) * H + hi) * W + wi] +=
-                        go * wci_d[kh * k + kw];
-                  }
-                }
-              }
+    const int K = kred();
+    const int M = Ho * Wo;
+    gemm_tn(cols.data(), dy, w.g.data(), K, cout, M, true);
+    for (int m = 0; m < M; ++m) {
+      const float* dyr = dy + static_cast<size_t>(m) * cout;
+      for (int co = 0; co < cout; ++co) b.g[co] += dyr[co];
+    }
+    if (!dx) return;
+    std::vector<float> dcols(static_cast<size_t>(M) * K);
+    gemm_nt(dy, w.d.data(), dcols.data(), M, K, cout, false);
+    std::fill(dx, dx + static_cast<size_t>(H) * W * cin, 0.f);
+    for (int ho = 0; ho < Ho; ++ho) {
+      const int h0 = ho * s - p;
+      for (int wo = 0; wo < Wo; ++wo) {
+        const int w0 = wo * s - p;
+        const float* src = &dcols[(static_cast<size_t>(ho) * Wo + wo) * K];
+        for (int ci = 0; ci < cin; ++ci)
+          for (int kh = 0; kh < k; ++kh) {
+            const int hi = h0 + kh;
+            for (int kw = 0; kw < k; ++kw) {
+              const int wi = w0 + kw;
+              if (hi >= 0 && hi < H && wi >= 0 && wi < W)
+                dx[(static_cast<size_t>(hi) * W + wi) * cin + ci] += *src;
+              ++src;
+            }
           }
-        }
+      }
     }
   }
   void params(std::vector<Param*>& ps) {
@@ -450,73 +475,85 @@ struct Conv2d {
   }
 };
 
-// Transposed conv.  weight:[cin,cout,k,k]
+// Transposed conv (NHWC).  w: [k][k][cout][cin]
 struct ConvT2d {
   int cin = 0, cout = 0, k = 0, s = 1, p = 0;
   int H = 0, W = 0, Ho = 0, Wo = 0;
   Param w, b;
-  std::vector<float> x;
+  std::vector<float> x;  // [H*W*cin]
+  std::vector<float> tmp;
 
   void init(int cin_, int cout_, int k_, int s_, int p_, Rng& rng) {
-    cin = cin_; cout = cout_; k = k_; s = s_; p = p_;
+    cin = cin_;
+    cout = cout_;
+    k = k_;
+    s = s_;
+    p = p_;
     const float std = 1.f / std::sqrt(static_cast<float>(cin * k * k));
-    w.init(static_cast<size_t>(cin) * cout * k * k, std, rng, true);
+    w.init(static_cast<size_t>(cout) * cin * k * k, std, rng, true);
     b.init(cout, 0.f, rng, false);
   }
+
   void forward(const float* xin, int H_, int W_, float* y) {
-    H = H_; W = W_;
+    H = H_;
+    W = W_;
     Ho = (H - 1) * s - 2 * p + k;
     Wo = (W - 1) * s - 2 * p + k;
-    x.assign(xin, xin + static_cast<size_t>(cin) * H * W);
+    x.assign(xin, xin + static_cast<size_t>(H) * W * cin);
     std::fill(y, y + static_cast<size_t>(cout) * Ho * Wo, 0.f);
-    for (int ci = 0; ci < cin; ++ci)
-      for (int hi = 0; hi < H; ++hi)
-        for (int wi = 0; wi < W; ++wi) {
-          const float xv = x[(static_cast<size_t>(ci) * H + hi) * W + wi];
-          for (int co = 0; co < cout; ++co) {
-            const float* wc = &w.d[((static_cast<size_t>(ci) * cout + co) * k + 0) * k];
-            for (int kh = 0; kh < k; ++kh)
-              for (int kw = 0; kw < k; ++kw) {
-                const int ho = hi * s - p + kh;
-                const int wo = wi * s - p + kw;
-                if (ho >= 0 && ho < Ho && wo >= 0 && wo < Wo)
-                  y[(static_cast<size_t>(co) * Ho + ho) * Wo + wo] +=
-                      xv * wc[kh * k + kw];
-              }
+    tmp.resize(static_cast<size_t>(H) * W * cout);
+
+    for (int kh = 0; kh < k; ++kh)
+      for (int kw = 0; kw < k; ++kw) {
+        const float* woff = &w.d[((static_cast<size_t>(kh) * k + kw) * cout) * cin];
+        gemm_nt(x.data(), woff, tmp.data(), H * W, cout, cin, false);
+        for (int hi = 0; hi < H; ++hi) {
+          const int ho = hi * s - p + kh;
+          if (ho < 0 || ho >= Ho) continue;
+          for (int wi = 0; wi < W; ++wi) {
+            const int wo = wi * s - p + kw;
+            if (wo < 0 || wo >= Wo) continue;
+            const float* t = &tmp[(static_cast<size_t>(hi) * W + wi) * cout];
+            float* d = &y[(static_cast<size_t>(ho) * Wo + wo) * cout];
+            for (int co = 0; co < cout; ++co) d[co] += t[co];
           }
         }
-    for (int co = 0; co < cout; ++co)
-      for (int i = 0; i < Ho * Wo; ++i)
-        y[static_cast<size_t>(co) * Ho * Wo + i] += b.d[co];
-  }
-  void backward(const float* dy, float* dx) {
-    if (dx) std::fill(dx, dx + static_cast<size_t>(cin) * H * W, 0.f);
-    for (int co = 0; co < cout; ++co) {
-      float gb = 0;
-      for (int i = 0; i < Ho * Wo; ++i) gb += dy[static_cast<size_t>(co) * Ho * Wo + i];
-      b.g[co] += gb;
+      }
+    for (int m = 0; m < Ho * Wo; ++m) {
+      float* yr = y + static_cast<size_t>(m) * cout;
+      for (int co = 0; co < cout; ++co) yr[co] += b.d[co];
     }
-    for (int ci = 0; ci < cin; ++ci)
-      for (int hi = 0; hi < H; ++hi)
-        for (int wi = 0; wi < W; ++wi) {
-          const float xv = x[(static_cast<size_t>(ci) * H + hi) * W + wi];
-          float dxv = 0;
-          for (int co = 0; co < cout; ++co) {
-            float* wc = &w.g[((static_cast<size_t>(ci) * cout + co) * k + 0) * k];
-            const float* wd = &w.d[((static_cast<size_t>(ci) * cout + co) * k + 0) * k];
-            for (int kh = 0; kh < k; ++kh)
-              for (int kw = 0; kw < k; ++kw) {
-                const int ho = hi * s - p + kh;
-                const int wo = wi * s - p + kw;
-                if (ho >= 0 && ho < Ho && wo >= 0 && wo < Wo) {
-                  const float go = dy[(static_cast<size_t>(co) * Ho + ho) * Wo + wo];
-                  wc[kh * k + kw] += xv * go;
-                  dxv += wd[kh * k + kw] * go;
-                }
-              }
+  }
+
+  void backward(const float* dy, float* dx) {
+    for (int m = 0; m < Ho * Wo; ++m) {
+      const float* dyr = dy + static_cast<size_t>(m) * cout;
+      for (int co = 0; co < cout; ++co) b.g[co] += dyr[co];
+    }
+    if (dx) std::fill(dx, dx + static_cast<size_t>(H) * W * cin, 0.f);
+    std::vector<float> dyg(static_cast<size_t>(H) * W * cout);
+
+    for (int kh = 0; kh < k; ++kh)
+      for (int kw = 0; kw < k; ++kw) {
+        float* wg = &w.g[((static_cast<size_t>(kh) * k + kw) * cout) * cin];
+        float* wd = &w.d[((static_cast<size_t>(kh) * k + kw) * cout) * cin];
+        // Gather dy rows that this kernel tap contributes to.
+        for (int hi = 0; hi < H; ++hi) {
+          const int ho = hi * s - p + kh;
+          for (int wi = 0; wi < W; ++wi) {
+            const int wo = wi * s - p + kw;
+            float* t = &dyg[(static_cast<size_t>(hi) * W + wi) * cout];
+            if (ho >= 0 && ho < Ho && wo >= 0 && wo < Wo) {
+              const float* d = &dy[(static_cast<size_t>(ho) * Wo + wo) * cout];
+              std::memcpy(t, d, sizeof(float) * cout);
+            } else {
+              std::fill(t, t + cout, 0.f);
+            }
           }
-          if (dx) dx[(static_cast<size_t>(ci) * H + hi) * W + wi] += dxv;
         }
+        gemm_tn(dyg.data(), x.data(), wg, cout, cin, H * W, true);
+        if (dx) gemm_nn(dyg.data(), wd, dx, H * W, cin, cout, true);
+      }
   }
   void params(std::vector<Param*>& ps) {
     ps.push_back(&w);

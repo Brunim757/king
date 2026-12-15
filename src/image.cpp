@@ -1,6 +1,7 @@
 #include "king/image.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace king {
@@ -126,6 +127,63 @@ bool load_raw_rgba(const std::string& path, int w, int h, Image& img) {
   const size_t got = std::fread(img.px.data(), 1, want, f);
   std::fclose(f);
   return got == want;
+}
+
+Image rgba_from_floats(const std::vector<float>& f, int w, int h, int alpha_cut) {
+  Image img(w, h);
+  const size_t n = static_cast<size_t>(w) * h;
+  for (size_t i = 0; i < n; ++i) {
+    for (int c = 0; c < 4; ++c) {
+      int v = static_cast<int>(std::lround((f[i * 4 + c] * 0.5f + 0.5f) * 255.f));
+      v = std::max(0, std::min(255, v));
+      if (c == 3 && alpha_cut >= 0) v = v >= alpha_cut ? 255 : 0;
+      img.px[i * 4 + c] = static_cast<uint8_t>(v);
+    }
+    if (img.px[i * 4 + 3] == 0) {
+      img.px[i * 4 + 0] = 0;
+      img.px[i * 4 + 1] = 0;
+      img.px[i * 4 + 2] = 0;
+    }
+  }
+  return img;
+}
+
+Image upscale(const Image& src, int factor) {
+  Image out(src.w * factor, src.h * factor);
+  for (int y = 0; y < out.h; ++y)
+    for (int x = 0; x < out.w; ++x)
+      std::memcpy(out.at(x, y), src.at(x / factor, y / factor), 4);
+  return out;
+}
+
+bool save_grid(const std::string& path, const std::vector<Image>& imgs, int cols,
+               int scale) {
+  if (imgs.empty() || cols <= 0) return false;
+  const int rows = (static_cast<int>(imgs.size()) + cols - 1) / cols;
+  const int cw = imgs[0].w * scale, ch = imgs[0].h * scale;
+  Image out(cols * (cw + 1) + 1, rows * (ch + 1) + 1);
+  for (auto& p : out.px) p = 0;
+  // Opaque dark background so transparent sprites stay visible.
+  for (size_t i = 0; i < out.px.size(); i += 4) out.px[i + 3] = 255;
+  for (size_t k = 0; k < imgs.size(); ++k) {
+    const int cx = static_cast<int>(k) % cols, cy = static_cast<int>(k) / cols;
+    const int ox = 1 + cx * (cw + 1), oy = 1 + cy * (ch + 1);
+    const Image big = upscale(imgs[k], scale);
+    for (int y = 0; y < ch; ++y)
+      for (int x = 0; x < cw; ++x) {
+        const uint8_t* s = big.at(x, y);
+        uint8_t* d = out.at(ox + x, oy + y);
+        if (s[3] == 0) {
+          // Checkerboard for transparent pixels.
+          const uint8_t v = ((x / 4 + y / 4) & 1) ? 40 : 26;
+          d[0] = d[1] = d[2] = v;
+          d[3] = 255;
+        } else {
+          std::memcpy(d, s, 4);
+        }
+      }
+  }
+  return save_png(path, out);
 }
 
 }  // namespace king
