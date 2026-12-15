@@ -24,6 +24,7 @@ jobs:
           path: runs
           key: king-ckpt-publish-${{ github.run_id }}
           restore-keys: |
+            king-ckpt-final-
             king-ckpt-
 
       - name: Collect model files
