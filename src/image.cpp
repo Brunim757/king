@@ -148,6 +148,109 @@ Image rgba_from_floats(const std::vector<float>& f, int w, int h, int alpha_cut)
   return img;
 }
 
+void quantize_rgba(Image& img, int colors) {
+  if (colors < 2 || img.px.empty()) return;
+
+  struct P {
+    float r, g, b;
+  };
+  std::vector<P> pts;
+  pts.reserve(img.px.size() / 4);
+  for (size_t i = 0; i < img.px.size(); i += 4)
+    if (img.px[i + 3] != 0)
+      pts.push_back({static_cast<float>(img.px[i]),
+                     static_cast<float>(img.px[i + 1]),
+                     static_cast<float>(img.px[i + 2])});
+  if (pts.empty()) return;
+
+  const int k = std::min<int>(colors, static_cast<int>(pts.size()));
+  if (k < 2) return;
+
+  // Deterministic initialisation: mean, then repeatedly the point farthest
+  // from the current centres.  This is the usual k-means++ idea without RNG,
+  // so the same sprite always gets the same palette.
+  std::vector<P> c(static_cast<size_t>(k));
+  double mr = 0, mg = 0, mb = 0;
+  for (const auto& p : pts) {
+    mr += p.r;
+    mg += p.g;
+    mb += p.b;
+  }
+  c[0] = {static_cast<float>(mr / pts.size()),
+          static_cast<float>(mg / pts.size()),
+          static_cast<float>(mb / pts.size())};
+  std::vector<float> best(pts.size(), 1e30f);
+  for (int j = 0; j < k; ++j) {
+    if (j > 0) {
+      size_t far = 0;
+      float fd = -1.f;
+      for (size_t i = 0; i < pts.size(); ++i)
+        if (best[i] > fd) {
+          fd = best[i];
+          far = i;
+        }
+      c[j] = pts[far];
+    }
+    for (size_t i = 0; i < pts.size(); ++i) {
+      const float dr = pts[i].r - c[j].r;
+      const float dg = pts[i].g - c[j].g;
+      const float db = pts[i].b - c[j].b;
+      best[i] = std::min(best[i], dr * dr + dg * dg + db * db);
+    }
+  }
+
+  std::vector<double> sr(static_cast<size_t>(k)), sg(static_cast<size_t>(k)),
+      sb(static_cast<size_t>(k));
+  std::vector<int> sn(static_cast<size_t>(k));
+  for (int it = 0; it < 12; ++it) {
+    std::fill(sr.begin(), sr.end(), 0.0);
+    std::fill(sg.begin(), sg.end(), 0.0);
+    std::fill(sb.begin(), sb.end(), 0.0);
+    std::fill(sn.begin(), sn.end(), 0);
+    for (const auto& p : pts) {
+      int bi = 0;
+      float bd = 1e30f;
+      for (int j = 0; j < k; ++j) {
+        const float dr = p.r - c[j].r, dg = p.g - c[j].g, db = p.b - c[j].b;
+        const float d = dr * dr + dg * dg + db * db;
+        if (d < bd) {
+          bd = d;
+          bi = j;
+        }
+      }
+      sr[bi] += p.r;
+      sg[bi] += p.g;
+      sb[bi] += p.b;
+      ++sn[bi];
+    }
+    for (int j = 0; j < k; ++j)
+      if (sn[j] > 0) {
+        c[j] = {static_cast<float>(sr[j] / sn[j]),
+                static_cast<float>(sg[j] / sn[j]),
+                static_cast<float>(sb[j] / sn[j])};
+      }
+  }
+
+  for (size_t i = 0; i < img.px.size(); i += 4) {
+    if (img.px[i + 3] == 0) continue;
+    int bi = 0;
+    float bd = 1e30f;
+    for (int j = 0; j < k; ++j) {
+      const float dr = static_cast<float>(img.px[i]) - c[j].r;
+      const float dg = static_cast<float>(img.px[i + 1]) - c[j].g;
+      const float db = static_cast<float>(img.px[i + 2]) - c[j].b;
+      const float d = dr * dr + dg * dg + db * db;
+      if (d < bd) {
+        bd = d;
+        bi = j;
+      }
+    }
+    img.px[i + 0] = static_cast<uint8_t>(std::lround(c[bi].r));
+    img.px[i + 1] = static_cast<uint8_t>(std::lround(c[bi].g));
+    img.px[i + 2] = static_cast<uint8_t>(std::lround(c[bi].b));
+  }
+}
+
 Image upscale(const Image& src, int factor) {
   Image out(src.w * factor, src.h * factor);
   for (int y = 0; y < out.h; ++y)

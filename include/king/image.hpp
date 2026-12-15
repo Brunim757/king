@@ -34,6 +34,13 @@ bool load_raw_rgba(const std::string& path, int w, int h, Image& img);
 Image rgba_from_floats(const std::vector<float>& f, int w, int h,
                        int alpha_cut = 128);
 
+// Adaptive per-sprite palette (deterministic k-means over the opaque pixels).
+// Keeps all RGBA information but flattens interpolation noise, which makes the
+// sampler output read as pixel art instead of a blurred rendering.  `colors`
+// is the maximum palette size per sprite (0 / <2 disables it).  The palette is
+// chosen per sprite, not fixed globally.
+void quantize_rgba(Image& img, int colors);
+
 // Nearest-neighbour upscale, for readable previews.
 Image upscale(const Image& src, int factor);
 

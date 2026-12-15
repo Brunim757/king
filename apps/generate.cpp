@@ -88,16 +88,64 @@ const std::map<std::string, std::string>& pt_dict() {
   return d;
 }
 
-std::string translate_pt(const std::string& s) {
+bool is_descriptor(const std::string& w) {
+  static const std::vector<std::string> words = {
+      "red",   "blue",  "green", "yellow", "orange", "purple", "pink",
+      "cyan",  "black", "white", "gray",   "grey",   "brown",  "golden",
+      "silver", "gold", "bronze", "copper", "iron",  "steel",  "wooden",
+      "stone", "crystal", "glass", "fire", "ice",   "water",  "earth",
+      "wind",  "dark",  "light", "holy",   "evil",   "magical", "magic",
+      "shiny", "glowing", "flaming", "frozen", "legendary", "poisonous",
+      "giant", "small", "large", "tiny", "beautiful", "ancient", "cursed",
+      "treasure", "diamond", "ruby", "emerald", "sapphire", "pearl"};
+  return std::find(words.begin(), words.end(), w) != words.end();
+}
+
+bool is_pt_stopword(const std::string& w) {
+  return w == "de" || w == "do" || w == "da" || w == "dos" || w == "das" ||
+         w == "of";
+}
+
+// The caption corpus is English, so "sword golden" should become "golden
+// sword" and "shield de silver" should become "silver shield".  This is a
+// small, deterministic reordering pass; unknown words are left untouched.
+std::string reorder_english(const std::vector<std::string>& in) {
+  std::vector<std::string> w;
+  for (const auto& x : in)
+    if (!is_pt_stopword(x)) w.push_back(x);
+  if (w.size() < 2) return w.empty() ? std::string() : w[0];
+
+  size_t art = 0;
+  const std::string first = w[0];
+  if (first == "a" || first == "an" || first == "the") art = 1;
+  size_t start = w.size();
+  while (start > art && is_descriptor(w[start - 1])) --start;
+  if (start > art && start < w.size()) {
+    std::vector<std::string> out;
+    out.insert(out.end(), w.begin(), w.begin() + art);
+    out.insert(out.end(), w.begin() + start, w.end());
+    out.insert(out.end(), w.begin() + art, w.begin() + start);
+    w.swap(out);
+  }
+
   std::string out;
+  for (const auto& x : w) {
+    if (!out.empty()) out.push_back(' ');
+    out += x;
+  }
+  return out;
+}
+
+std::string translate_pt(const std::string& s) {
+  std::vector<std::string> words;
   std::string word;
   auto flush = [&]() {
     if (word.empty()) return;
     std::string low = word;
-    for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (auto& c : low)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     const auto it = pt_dict().find(low);
-    if (!out.empty()) out.push_back(' ');
-    out += (it != pt_dict().end() ? it->second : word);
+    words.push_back(it != pt_dict().end() ? it->second : word);
     word.clear();
   };
   for (char c : s) {
@@ -108,7 +156,7 @@ std::string translate_pt(const std::string& s) {
     }
   }
   flush();
-  return out;
+  return reorder_english(words);
 }
 
 }  // namespace
@@ -122,6 +170,7 @@ int main(int argc, char** argv) {
   const char* lmpath = argval(argc, argv, "--lm", "runs/lm.bin");
   const int per_prompt = argi(argc, argv, "--n", 4);
   const int steps = argi(argc, argv, "--steps", 8);
+  const int colors = argi(argc, argv, "--colors", 32);
   const int seed = argi(argc, argv, "--seed", 1);
   const double cfg = argf(argc, argv, "--cfg", 3.0);
   const double temp = argf(argc, argv, "--temp", 0.9);
@@ -191,6 +240,7 @@ int main(int argc, char** argv) {
       std::vector<float> px;
       vq.decode_codes(codes, px);
       Image img = rgba_from_floats(px, vq.size, vq.size, 128);
+      quantize_rgba(img, colors);
       imgs.push_back(img);
       std::printf("[%d] \"%s\" (%s) %.2fs codes:", k, raw.c_str(), caption.c_str(),
                   now_s() - t0);

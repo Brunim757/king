@@ -9,6 +9,9 @@ dependency is OpenMP.
 
 - **32×32 RGBA**, full colour and transparency from the start (no fixed palette).
 - **Text conditioned**: `"dragão"`, `"a red dragon"`, `"golden sword"`.
+- **Pixel-art finish**: an adaptive per-sprite palette (32 colours by default)
+  removes interpolation noise from the VQ decoder; `--colors 0` keeps the raw
+  RGBA output.
 - **Fast sampling**: 64 visual tokens decoded in parallel (MaskGIT), not 1024
   pixels one at a time.
 - **Continuous training** on GitHub Actions from the latest checkpoint, on a
@@ -30,8 +33,12 @@ da run do Actions. Depois de compilar:
 ```bash
 unzip king-model.zip -d runs/
 ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
-  --prompt "dragão" --n 4 --steps 12 --cfg 3.0 --out runs/sample.png
+  --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --colors 32 --out runs/sample.png
 ```
+
+`--prompt` accepts `|` to generate several prompts in one grid. Portuguese is
+translated and reordered to the English caption style (`"espada dourada"` →
+`"golden sword"`). Use `--colors 0` for the raw, unquantised RGBA output.
 
 ## Architecture
 
@@ -118,7 +125,7 @@ cmake --build build -j
 ./build/king_train_vq --data data/images.raw --val data/val.raw --out runs/vq.bin --minutes 20
 ./build/king_dump_codes --images data/images.raw --vq runs/vq.bin --out data/codes.u16 --meta data/codes.meta
 ./build/king_train_lm --codes data/codes.u16 --captions data/captions.txt --bpe data/bpe.txt --vq runs/vq.bin --out runs/lm.bin --minutes 20
-./build/king_generate --prompt "dragão" --n 4 --steps 12 --out runs/sample.png
+./build/king_generate --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --colors 32 --out runs/sample.png
 ```
 
 ## Layout
