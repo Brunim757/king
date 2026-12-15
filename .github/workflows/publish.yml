@@ -1,0 +1,65 @@
+name: publish
+
+# Manual helper: restore the latest cached checkpoint and publish it to the
+# `ckpt` release so the model files are one click away.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore latest checkpoint cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runs
+          key: king-ckpt-publish-${{ github.run_id }}
+          restore-keys: |
+            king-ckpt-final-
+
+      - name: Restore tokenizer cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/bpe.txt
+          key: king-data-publish-${{ github.run_id }}
+          restore-keys: |
+            king-data-
+
+      - name: Collect model files
+        run: |
+          test -s runs/lm.bin
+          test -s runs/vq.bin
+          if [ ! -s runs/bpe.txt ]; then cp data/bpe.txt runs/bpe.txt; fi
+          test -s runs/bpe.txt
+          mkdir -p out
+          cp runs/lm.bin runs/vq.bin runs/bpe.txt out/
+          # Keep the tokenizer with the checkpoints from now on.
+          cp runs/bpe.txt data/bpe.txt
+          (cd out && zip -j king-model.zip lm.bin vq.bin bpe.txt)
+          ls -lh out/
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES='Modelo do King (checkpoints continuos, atualizados a cada treino).
+
+Arquivos:
+- lm.bin: MaskGIT LM (gera os 64 tokens da imagem a partir do texto)
+- vq.bin: VQ-VAE (decodifica os tokens em sprite 32x32 RGBA)
+- bpe.txt: tokenizador BPE (vocabulario + merges)
+- king-model.zip: os tres juntos
+
+Uso:
+  ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin --prompt "dragao" --n 4 --out sprite.png'
+          if ! gh release view ckpt >/dev/null 2>&1; then
+            gh release create ckpt --title "king checkpoints" --notes "$NOTES"
+          else
+            gh release edit ckpt --notes "$NOTES"
+          fi
+          gh release upload ckpt out/lm.bin out/vq.bin out/bpe.txt out/king-model.zip --clobber
