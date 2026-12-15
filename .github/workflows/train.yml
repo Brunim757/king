@@ -1,8 +1,8 @@
 name: train
 
-# Continuous training of King.  Every scheduled run resumes the latest VQ and
-# LM checkpoints, recomputes the frozen-tokenizer codes only when the VQ
-# checkpoint changed, and spends the rest of the job on the MaskGIT LM.
+# Continuous training of King.  Every run resumes the latest VQ and LM
+# checkpoints, recomputes the frozen-tokenizer codes only when the VQ checkpoint
+# changed, and spends the rest of the job on the MaskGIT LM.
 on:
   schedule:
     - cron: "0 */6 * * *"
@@ -29,14 +29,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   JOB_MINUTES: ${{ github.event.inputs.job_minutes || '330' }}
   VQ_MINUTES_IN: ${{ github.event.inputs.vq_minutes || '0' }}
   LM_MINUTES_IN: ${{ github.event.inputs.lm_minutes || '0' }}
   FRESH_CODES: ${{ github.event.inputs.fresh_codes || '0' }}
-  OMP_NUM_THREADS: "4"
   THREADS: "4"
 
 jobs:
@@ -76,11 +75,25 @@ jobs:
       - name: Fetch dataset
         run: python3 scripts/fetch_data.py --out data
 
+      - name: Restore checkpoints
+        uses: actions/cache/restore@v4
+        with:
+          path: runs
+          key: king-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: king-ckpt-
+
+      # The tokenizer is part of the model: it lives in runs/ (checkpoint cache)
+      # so a dataset change never silently re-tokenises the corpus.
       - name: Train tokenizer (BPE)
         run: |
-          if [ ! -s data/bpe.txt ]; then
-            ./build/king_train_bpe --captions data/captions.txt --out data/bpe.txt --vocab 1536
+          if [ ! -s runs/bpe.txt ]; then
+            if [ -s data/bpe.txt ]; then
+              cp data/bpe.txt runs/bpe.txt
+            else
+              ./build/king_train_bpe --captions data/captions.txt --out runs/bpe.txt --vocab 1536
+            fi
           fi
+          cp runs/bpe.txt data/bpe.txt
           ls -l data/
 
       - name: Save dataset cache
@@ -95,13 +108,6 @@ jobs:
             data/bpe.txt
             data/.manifest
           key: king-data-${{ hashFiles('scripts/fetch_data.py') }}
-
-      - name: Restore checkpoints
-        uses: actions/cache/restore@v4
-        with:
-          path: runs
-          key: king-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: king-ckpt-
 
       - name: Stage 1 - VQ tokenizer
         id: vq
@@ -201,7 +207,7 @@ jobs:
           echo "training LM for $lm_min minutes"
           ./build/king_train_lm \
             --codes data/codes.u16 --captions data/captions.txt \
-            --bpe data/bpe.txt --vq runs/vq.bin \
+            --bpe runs/bpe.txt --vq runs/vq.bin \
             --val-codes data/val_codes.u16 --val-captions data/val.txt \
             --out runs/lm.bin --grid runs/lm_grid.png \
             --batch 16 --steps 100000000 --minutes "$lm_min" \
@@ -216,7 +222,7 @@ jobs:
         run: |
           mkdir -p runs/samples
           ./build/king_generate \
-            --bpe data/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
+            --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
             --prompt "dragão|espada dourada|poção azul|mago roxo|escudo de prata|baú de tesouro|cavaleiro|estrela|a red dragon|a golden sword|a blue potion|a purple wizard" \
             --n 2 --steps 12 --cfg 3.0 --temp 0.9 \
             --out runs/samples.png --dir runs/samples --t-txt 24
@@ -251,3 +257,14 @@ jobs:
         with:
           path: runs
           key: king-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Durable backup: caches can be evicted, releases cannot.
+      - name: Back up checkpoints (release)
+        if: always() && hashFiles('runs/lm.bin') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ckpt >/dev/null 2>&1 || \
+            gh release create ckpt --title "king checkpoints" --notes "rolling training checkpoints (overwritten every run)"
+          gh release upload ckpt runs/lm.bin runs/vq.bin runs/bpe.txt --clobber

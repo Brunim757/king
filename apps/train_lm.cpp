@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
   lm.vocab = bpe.vocab_size;
   lm.K = 1024;
   lm.T_img = 64;
-  lm.T_txt = argi(argc, argv, "--t-txt", 20);
+  lm.T_txt = argi(argc, argv, "--t-txt", 24);
   lm.d = argi(argc, argv, "--d", 128);
   lm.layers = argi(argc, argv, "--layers", 4);
   lm.heads = argi(argc, argv, "--heads", 4);
