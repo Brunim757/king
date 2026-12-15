@@ -20,26 +20,16 @@ jobs:
           path: runs
           key: king-ckpt-publish-${{ github.run_id }}
           restore-keys: |
-            king-ckpt-final-
-
-      - name: Restore tokenizer cache
-        uses: actions/cache/restore@v4
-        with:
-          path: data/bpe.txt
-          key: king-data-publish-${{ github.run_id }}
-          restore-keys: |
-            king-data-
+            king-ckpt-
 
       - name: Collect model files
         run: |
+          ls -lh runs/ || true
           test -s runs/lm.bin
           test -s runs/vq.bin
-          if [ ! -s runs/bpe.txt ]; then cp data/bpe.txt runs/bpe.txt; fi
           test -s runs/bpe.txt
           mkdir -p out
           cp runs/lm.bin runs/vq.bin runs/bpe.txt out/
-          # Keep the tokenizer with the checkpoints from now on.
-          cp runs/bpe.txt data/bpe.txt
           (cd out && zip -j king-model.zip lm.bin vq.bin bpe.txt)
           ls -lh out/
 
