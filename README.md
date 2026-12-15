@@ -14,6 +14,25 @@ dependency is OpenMP.
 - **Continuous training** on GitHub Actions from the latest checkpoint, on a
   cron schedule.
 
+## Modelo pronto (download)
+
+Os checkpoints atuais ficam na release [`ckpt`](https://github.com/Brunim757/king/releases/tag/ckpt),
+atualizada ao fim de cada treino:
+
+- [`king-model.zip`](https://github.com/Brunim757/king/releases/download/ckpt/king-model.zip) — os três arquivos abaixo juntos
+- [`lm.bin`](https://github.com/Brunim757/king/releases/download/ckpt/lm.bin) — gerador MaskGIT (etapa 2)
+- [`vq.bin`](https://github.com/Brunim757/king/releases/download/ckpt/vq.bin) — tokenizador VQ-VAE (etapa 1)
+- [`bpe.txt`](https://github.com/Brunim757/king/releases/download/ckpt/bpe.txt) — tokenizador de texto BPE
+
+O mesmo modelo também é anexado em cada artifact `king-<run_number>` da página
+da run do Actions. Depois de compilar:
+
+```bash
+unzip king-model.zip -d runs/
+./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
+  --prompt "dragão" --n 4 --steps 12 --cfg 3.0 --out runs/sample.png
+```
+
 ## Architecture
 
 ```
@@ -73,11 +92,14 @@ Everything runs on GitHub Actions (`.github/workflows/train.yml`) every 6 hours:
 2. train the VQ tokenizer (60 min on the first run, frozen afterwards);
 3. recompute `codes.u16` only when the VQ checkpoint changed;
 4. train the MaskGIT LM for the rest of the job budget, resuming `runs/lm.bin`;
-5. sample a fixed prompt grid and upload it as a workflow artifact.
+5. sample a fixed prompt grid, upload previews + checkpoints as the workflow
+   artifact `king-<run_number>`, and back up `lm.bin`, `vq.bin`, `bpe.txt` and
+   `king-model.zip` to the `ckpt` release.
 
-Checkpoints and the dataset are stored in the Actions cache. Training never
-restarts from scratch: if a checkpoint exists but cannot be loaded, the trainer
-refuses to run instead of silently reinitialising.
+Checkpoints and the dataset are stored in the Actions cache (and mirrored to the
+`ckpt` release). Training never restarts from scratch: if a checkpoint exists
+but cannot be loaded, the trainer refuses to run instead of silently
+reinitialising.
 
 Manual run with extra tokenizer work:
 

@@ -239,7 +239,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           ls -l runs || true
 
-      - name: Upload previews
+      - name: Upload previews + checkpoints
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -247,6 +247,7 @@ jobs:
           path: |
             runs/*.png
             runs/*.txt
+            runs/*.bin
             runs/samples/*.png
           retention-days: 14
           if-no-files-found: ignore
@@ -265,6 +266,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          zip -j /tmp/king-model.zip runs/lm.bin runs/vq.bin runs/bpe.txt
+          NOTES='Modelo do King (checkpoints continuos, atualizados a cada treino). Arquivos: lm.bin (MaskGIT LM), vq.bin (VQ-VAE), bpe.txt (tokenizador BPE), king-model.zip (os tres juntos). Uso: ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin --prompt "dragao" --n 4 --out sprite.png'
           gh release view ckpt >/dev/null 2>&1 || \
-            gh release create ckpt --title "king checkpoints" --notes "rolling training checkpoints (overwritten every run)"
-          gh release upload ckpt runs/lm.bin runs/vq.bin runs/bpe.txt --clobber
+            gh release create ckpt --title "king checkpoints" --notes "$NOTES"
+          gh release upload ckpt runs/lm.bin runs/vq.bin runs/bpe.txt /tmp/king-model.zip --clobber
