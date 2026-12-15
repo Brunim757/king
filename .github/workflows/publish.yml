@@ -1,9 +1,13 @@
 name: publish
 
-# Manual helper: restore the latest cached checkpoint and publish it to the
-# `ckpt` release so the model files are one click away.
+# Restore the latest cached checkpoint and publish it to the `ckpt` release so
+# the model files are one click away.  Runs automatically whenever a training
+# run completes (keeps king-model.zip in sync) and can be dispatched manually.
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["train"]
+    types: [completed]
 
 permissions:
   contents: write
