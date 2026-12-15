@@ -47,19 +47,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES='Modelo do King (checkpoints continuos, atualizados a cada treino).
+          cat > NOTES.md <<'EOF'
+          Modelo do King (checkpoints continuos, atualizados a cada treino).
 
-Arquivos:
-- lm.bin: MaskGIT LM (gera os 64 tokens da imagem a partir do texto)
-- vq.bin: VQ-VAE (decodifica os tokens em sprite 32x32 RGBA)
-- bpe.txt: tokenizador BPE (vocabulario + merges)
-- king-model.zip: os tres juntos
+          Arquivos:
+          - lm.bin: MaskGIT LM (gera os 64 tokens da imagem a partir do texto)
+          - vq.bin: VQ-VAE (decodifica os tokens em sprite 32x32 RGBA)
+          - bpe.txt: tokenizador BPE (vocabulario + merges)
+          - king-model.zip: os tres juntos
 
-Uso:
-  ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin --prompt "dragao" --n 4 --out sprite.png'
+          Uso:
+          ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin --prompt "dragao" --n 4 --out sprite.png
+          EOF
+          # Strip the YAML block-scalar indentation from the notes file.
+          sed -i 's/^          //' NOTES.md
           if ! gh release view ckpt >/dev/null 2>&1; then
-            gh release create ckpt --title "king checkpoints" --notes "$NOTES"
+            gh release create ckpt --title "king checkpoints" --notes-file NOTES.md
           else
-            gh release edit ckpt --notes "$NOTES"
+            gh release edit ckpt --notes-file NOTES.md
           fi
           gh release upload ckpt out/lm.bin out/vq.bin out/bpe.txt out/king-model.zip --clobber
