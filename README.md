@@ -17,7 +17,30 @@ dependency is OpenMP.
 - **Continuous training** on GitHub Actions from the latest checkpoint, on a
   cron schedule.
 
-## King v2 (treino contínuo)
+## King v3 (treino contínuo, ativo)
+
+O v3 é o modelo **pequeno** que rende mais por hora de CPU: mesmo tokenizer VQ
+do v2 (8×8×64) e mesmo corpus limpo, mas um LM de ~2,6M (`d=192`, 4 camadas, 6
+heads). O v2 de 12M aprendia um pouco mais por passo, porém rodava ~9× mais
+devagar no runner (CPU, 4 threads); em tempo de parede o pequeno chega antes em
+sprites bons. Release: [`ckpt-v3`](https://github.com/Brunim757/king/releases/tag/ckpt-v3).
+
+- `lm.bin` — MaskGIT de **~2,6M de parâmetros** (`d=192`, 4 camadas, 6 heads, MLP 768)
+- `vq.bin` — tokenizer VQ-VAE 8×8 (o mesmo do v1/v2)
+- `bpe.txt` — BPE de 2048 tokens
+
+```bash
+unzip king-v3-model.zip -d runs/v3
+./build/king_generate --bpe runs/v3/bpe.txt --vq runs/v3/vq.bin \
+  --lm runs/v3/lm.bin --prompt "dragão" --n 4 --steps 20 --cfg 5.0 \
+  --top-k 64 --colors 32 --out runs/v3/sample.png
+```
+
+O v3 reaproveita o cache de dados e os códigos VQ congelados do v2, então cada
+run começa a treinar o LM quase imediatamente. O v2 12M está **pausado** (só
+`workflow_dispatch`).
+
+## King v2 (12M, pausado)
 
 A segunda geração está na release [`ckpt-v2`](https://github.com/Brunim757/king/releases/tag/ckpt-v2):
 
@@ -34,8 +57,10 @@ unzip king-v2-model.zip -d runs/v2
 ```
 
 O sampler lê a arquitetura do próprio checkpoint; não é preciso passar `--d`,
-`--layers` nem `--t-txt`. O v2 treina em paralelo ao v1
-(`.github/workflows/train_v2.yml`) sem misturar caches nem checkpoints.
+`--layers` nem `--t-txt`. O v2 treinava em paralelo ao v1
+(`.github/workflows/train_v2.yml`) sem misturar caches nem checkpoints, mas foi
+pausado em favor do v3: num runner CPU o ganho de CE por passo não compensava o
+throughput ~9× menor.
 
 ## Modelo v1 (download)
 
@@ -92,6 +117,7 @@ over ~20 steps with a cosine schedule.
 | --- | --- | --- | --- | --- |
 | v1 | 24 tokens | `d=128`, 4 layers, 4 heads, MLP 512 | 1.5M | `ckpt` |
 | v2 | 32 tokens | `d=384`, 6 layers, 8 heads, MLP 1536 | 12.1M | `ckpt-v2` |
+| v3 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768 | 2.6M | `ckpt-v3` |
 
 The sampler restricts each step to the top-k most likely codes (`--top-k 64`
 by default), which removes low-probability colour noise. The confidence score
@@ -119,7 +145,7 @@ those prompts have real support. Azygod is mixed in at a fixed hash fraction.
 azygod icons**, and strips the `"pixel art icon of a …"` boilerplate from their
 captions. That gives the larger LM cleaner prompts such as `"mint green
 computer monitor"` and `"golden sword"`. The result is packed once and cached
-by CI (`data/` for v1, `data_v2/` for v2):
+by CI (`data/` for v1, `data_v2/` for v2 and v3):
 
 - `data/images.raw` — `32*32*4` bytes per sprite
 - `data/captions.txt` — one caption per line, same order
@@ -128,13 +154,13 @@ by CI (`data/` for v1, `data_v2/` for v2):
 
 ## Training
 
-Everything runs on GitHub Actions every 6 hours. Two independent pipelines
-share the same C++ code:
+Everything runs on GitHub Actions. Independent pipelines share the same C++ code:
 
 | workflow | model | cache dir | release |
 | --- | --- | --- | --- |
 | `train.yml` | v1, 1.5M | `runs/` | `ckpt` |
-| `train_v2.yml` | v2, 12.1M | `runs/v2/` | `ckpt-v2` |
+| `train_v3.yml` | v3, 2.6M (ativo) | `runs/v3/` | `ckpt-v3` |
+| `train_v2.yml` | v2, 12.1M (pausado) | `runs/v2/` | `ckpt-v2` |
 
 Each run:
 
@@ -147,7 +173,7 @@ Each run:
    backs the model up to the matching release.
 
 Checkpoints and the dataset are stored in the Actions cache and mirrored to the
-matching release (`ckpt` / `ckpt-v2`). Training never restarts from scratch: if
+matching release (`ckpt` / `ckpt-v2` / `ckpt-v3`). Training never restarts from scratch: if
 a checkpoint exists but cannot be loaded, the trainer refuses to run instead of
 silently reinitialising.
 
@@ -155,6 +181,7 @@ Manual runs:
 
 ```bash
 gh workflow run train.yml -f vq_minutes=60 -f fresh_codes=1
+gh workflow run train_v3.yml -f job_minutes=330
 gh workflow run train_v2.yml -f job_minutes=330
 ```
 

@@ -6,9 +6,11 @@ name: train-v2
 # text-to-code model, which was the real bottleneck in v1.
 #
 # Checkpoints live in runs/v2 and never mix with the v1 cache/release.
+#
+# Paused: the 12M LM ran ~9x slower per step than the tiny models while the
+# val-CE gain per step was small, so wall-clock training is wasted on a CPU
+# runner.  Kept for manual runs only; v3 is the active pipeline.
 on:
-  schedule:
-    - cron: "30 */6 * * *"
   workflow_dispatch:
     inputs:
       job_minutes:
@@ -17,9 +19,6 @@ on:
       lm_minutes:
         description: "Cap LM training (0 = use the remaining budget)"
         default: "0"
-  push:
-    branches: [master]
-    paths: [".github/workflows/train_v2.yml"]
 
 concurrency:
   group: king-v2-train

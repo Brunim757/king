@@ -1,0 +1,244 @@
+name: train-v3
+
+# King v3: same frozen VQ tokenizer (8x8x64) and the cleaned v2 corpus, but a
+# tiny (~2.6M) MaskGIT LM sized for what a CPU-only runner can actually train.
+#
+# The 12M v2 scored a little better per step but ran ~9x slower, so on wall
+# clock the small model reaches good sprites far sooner.  The tokenizer codes
+# are shared with v2 (the VQ and BPE are frozen), so v3 starts training the LM
+# almost immediately instead of retraining the tokenizer or redumping codes.
+#
+# Checkpoints live in runs/v3 and never mix with the v1 or v2 caches/releases.
+on:
+  schedule:
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      job_minutes:
+        description: "Wall-clock budget for this job"
+        default: "330"
+      lm_minutes:
+        description: "Cap LM training (0 = use the remaining budget)"
+        default: "0"
+  push:
+    branches: [master]
+    paths: [".github/workflows/train_v3.yml"]
+
+concurrency:
+  group: king-v3-train
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  JOB_MINUTES: ${{ github.event.inputs.job_minutes || '330' }}
+  LM_MINUTES_IN: ${{ github.event.inputs.lm_minutes || '0' }}
+  THREADS: "4"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start clock
+        run: |
+          echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          mkdir -p runs/v3 data_v2
+
+      - name: Python deps
+        run: python3 -m pip install --quiet --disable-pip-version-check numpy pillow pyarrow
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ./build/king_gradcheck
+
+      - name: Restore dataset cache
+        id: datacache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_v2/images.raw
+            data_v2/captions.txt
+            data_v2/val.raw
+            data_v2/val.txt
+            data_v2/.manifest
+            data_v2/src
+          key: king-v2-data-${{ hashFiles('scripts/fetch_data_v2.py', 'scripts/fetch_data.py') }}
+
+      - name: Fetch dataset v2
+        run: python3 scripts/fetch_data_v2.py --out data_v2
+
+      - name: Save dataset cache
+        if: steps.datacache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data_v2/images.raw
+            data_v2/captions.txt
+            data_v2/val.raw
+            data_v2/val.txt
+            data_v2/.manifest
+            data_v2/src
+          key: king-v2-data-${{ hashFiles('scripts/fetch_data_v2.py', 'scripts/fetch_data.py') }}
+
+      - name: Restore checkpoints
+        uses: actions/cache/restore@v4
+        with:
+          path: runs/v3
+          key: king-v3-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: king-v3-ckpt-
+
+      - name: Bootstrap tokenizer
+        run: |
+          mkdir -p runs/v3
+          if [ ! -s runs/v3/vq.bin ]; then
+            if [ -s runs/v3/lm.bin ]; then
+              echo "LM checkpoint exists but vq.bin is missing; refusing to mix tokenizers"
+              exit 1
+            fi
+            echo "starting v3 from the published v2 tokenizer (same 8x8x64 VQ)"
+            curl -fL --retry 3 \
+              https://github.com/Brunim757/king/releases/download/ckpt-v2/vq.bin \
+              -o runs/v3/vq.bin
+          fi
+          if [ ! -s runs/v3/bpe.txt ]; then
+            if [ -s runs/v3/lm.bin ]; then
+              echo "LM checkpoint exists but bpe.txt is missing; refusing to remap token ids"
+              exit 1
+            fi
+            curl -fL --retry 3 \
+              https://github.com/Brunim757/king/releases/download/ckpt-v2/bpe.txt \
+              -o runs/v3/bpe.txt
+          fi
+          ./build/king_ckpt_info runs/v3/vq.bin | tee runs/v3/vq_info.txt
+
+      - name: Resolve code cache key
+        id: codes
+        run: |
+          step=$(awk '/^step /{print $2}' runs/v3/vq_info.txt)
+          manifest=$(sha1sum data_v2/.manifest | cut -c1-12)
+          # Codes are tokenizer-level, so v3 shares the v2 codes cache instead
+          # of redumping 671k sprites.
+          echo "key=king-v2-codes-${manifest}-${step}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore v2 codes
+        id: codescache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_v2/codes.u16
+            data_v2/codes.meta
+            data_v2/val_codes.u16
+            data_v2/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Freeze v2 codes
+        run: |
+          step=$(awk '/^step /{print $2}' runs/v3/vq_info.txt)
+          imgs=$(( $(stat -c%s data_v2/images.raw) / 4096 ))
+          have=0
+          if [ -s data_v2/codes.u16 ] && [ -s data_v2/codes.meta ] && [ "$(cat data_v2/codes.meta)" = "$step" ]; then
+            have=$(( $(stat -c%s data_v2/codes.u16) / 128 ))
+          fi
+          if [ "$have" -eq "$imgs" ]; then
+            echo "codes up to date: $imgs sprites at VQ step $step"
+          else
+            echo "dumping codes for $imgs sprites (was $have) at VQ step $step"
+            ./build/king_dump_codes --images data_v2/images.raw --vq runs/v3/vq.bin \
+              --out data_v2/codes.u16 --meta data_v2/codes.meta --threads "$THREADS"
+          fi
+          if [ ! -s data_v2/val_codes.u16 ] || [ "$(cat data_v2/val_codes.meta 2>/dev/null)" != "$step" ]; then
+            ./build/king_dump_codes --images data_v2/val.raw --vq runs/v3/vq.bin \
+              --out data_v2/val_codes.u16 --meta data_v2/val_codes.meta --threads "$THREADS"
+          fi
+          echo "CODES_OK=1" >> "$GITHUB_ENV"
+
+      - name: Save v2 codes
+        if: steps.codescache.outputs.cache-hit != 'true' && env.CODES_OK == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data_v2/codes.u16
+            data_v2/codes.meta
+            data_v2/val_codes.u16
+            data_v2/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Stage 2 - small MaskGIT LM
+        id: lm
+        run: |
+          elapsed=$(( $(date +%s) - START_EPOCH ))
+          remain=$(( JOB_MINUTES * 60 - elapsed - 900 ))
+          lm_min=$(( remain / 60 ))
+          if [ "$LM_MINUTES_IN" -gt 0 ] && [ "$LM_MINUTES_IN" -lt "$lm_min" ]; then
+            lm_min="$LM_MINUTES_IN"
+          fi
+          if [ "$lm_min" -lt 5 ]; then
+            echo "skipping LM: only ${lm_min} min left"
+            exit 0
+          fi
+          echo "training v3 LM for $lm_min minutes"
+          ./build/king_train_lm \
+            --codes data_v2/codes.u16 --captions data_v2/captions.txt \
+            --bpe runs/v3/bpe.txt --vq runs/v3/vq.bin \
+            --val-codes data_v2/val_codes.u16 --val-captions data_v2/val.txt \
+            --out runs/v3/lm.bin --export runs/v3/lm_weights.bin \
+            --grid runs/v3/lm_grid.png \
+            --batch 16 --steps 100000000 --minutes "$lm_min" \
+            --lr 3e-4 --wd 0.01 --cfg-drop 0.1 --t-txt 24 \
+            --d 192 --layers 4 --heads 6 --hidden 768 \
+            --val-n 64 --flip 1 --top-k 64 \
+            --save 500 --log 10 --val-every 250 --grid-every 1000 \
+            --threads "$THREADS"
+          ./build/king_ckpt_info runs/v3/lm.bin | tee runs/v3/lm_info.txt
+
+      - name: Sample sprites
+        if: hashFiles('runs/v3/lm.bin') != ''
+        run: |
+          mkdir -p runs/v3/samples
+          model=runs/v3/lm_weights.bin
+          [ -s "$model" ] || model=runs/v3/lm.bin
+          ./build/king_generate \
+            --bpe runs/v3/bpe.txt --vq runs/v3/vq.bin --lm "$model" \
+            --prompt "dragão|espada dourada|poção azul|mago roxo|escudo de prata|baú de tesouro|cavaleiro|estrela|dragão vermelho|espada de ouro|cavaleiro negro|slime verde" \
+            --n 2 --steps 20 --cfg 5.0 --temp 0.9 --top-k 64 --colors 32 \
+            --out runs/v3/samples.png --dir runs/v3/samples
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### King v3 training"
+            echo ""
+            echo "- job budget: ${JOB_MINUTES} min, elapsed: $(( ($(date +%s) - START_EPOCH) / 60 )) min"
+            [ -s runs/v3/vq_info.txt ] && echo "- VQ: $(tr '\n' ' ' < runs/v3/vq_info.txt)"
+            [ -s runs/v3/lm_info.txt ] && echo "- LM: $(tr '\n' ' ' < runs/v3/lm_info.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -l runs/v3 || true
+
+      - name: Upload v3 previews + weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-v3-${{ github.run_number }}
+          path: |
+            runs/v3/*.png
+            runs/v3/*.txt
+            runs/v3/lm_weights.bin
+            runs/v3/vq.bin
+            runs/v3/bpe.txt
+            runs/v3/samples/*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Save v3 checkpoints
+        if: always() && (hashFiles('runs/v3/lm.bin') != '' || hashFiles('runs/v3/vq.bin') != '')
+        uses: actions/cache/save@v4
+        with:
+          path: runs/v3
+          key: king-v3-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}
