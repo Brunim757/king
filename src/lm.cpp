@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 namespace king {
 
@@ -205,7 +206,7 @@ float LM::eval_batch(const LMBatch& b) {
 }
 
 void LM::generate(const std::vector<int>& text_ids, int steps, float cfg,
-                  float temp, Rng& rng, std::vector<int>& out) {
+                  float temp, int top_k, Rng& rng, std::vector<int>& out) {
   const int T = this->T();
   const int B = 2;  // conditional + unconditional
   std::vector<int> toks(static_cast<size_t>(B) * T, pad_id);
@@ -221,7 +222,7 @@ void LM::generate(const std::vector<int>& text_ids, int steps, float cfg,
   out.assign(T_img, 0);
   std::vector<uint8_t> filled(T_img, 0);
   int remaining = T_img;
-  std::vector<float> probs(K);
+  std::vector<float> probs(K), sorted(K);
   struct Cand {
     float conf;
     int pos;
@@ -243,27 +244,42 @@ void LM::generate(const std::vector<int>& text_ids, int steps, float cfg,
         probs[k] = z;
         maxv = std::max(maxv, z);
       }
-      double sum = 0;
-      for (int k = 0; k < K; ++k) {
+      for (int k = 0; k < K; ++k)
         probs[k] = std::exp(probs[k] - maxv);
-        sum += probs[k];
+
+      // Top-k truncation.  Codes outside the top-k are low-probability
+      // interpolation noise; keeping them is what makes old samples look
+      // grainy.  Ties are kept, so the effective k can be slightly larger.
+      const int kk = (top_k > 0 && top_k < K) ? top_k : K;
+      if (kk < K) {
+        std::copy(probs.begin(), probs.end(), sorted.begin());
+        std::nth_element(sorted.begin(), sorted.begin() + (kk - 1), sorted.end(),
+                         std::greater<float>());
+        const float thr = sorted[kk - 1];
+        for (int k = 0; k < K; ++k)
+          if (probs[k] < thr) probs[k] = 0.f;
       }
-      float best = 0;
-      float r = rng.uniform() * static_cast<float>(sum);
+      double sum = 0;
+      for (int k = 0; k < K; ++k) sum += probs[k];
+      if (sum <= 0) sum = 1;
+      const float r = rng.uniform() * static_cast<float>(sum);
       int pick = K - 1;
       float acc = 0;
-      for (int k = 0; k < K; ++k) {
-        acc += probs[k];
-        if (acc >= r) {
-          pick = k;
-          break;
-        }
-      }
-      // Track the most probable code for the confidence score.
       float pmax = 0;
-      for (int k = 0; k < K; ++k) pmax = std::max(pmax, probs[k]);
-      cand.push_back({pmax, j, pick});
-      (void)best;
+      for (int k = 0; k < K; ++k) {
+        pmax = std::max(pmax, probs[k]);
+        acc += probs[k];
+        if (pick == K - 1 && probs[k] > 0 && acc > r) pick = k;
+      }
+      if (probs[pick] <= 0)
+        for (int k = K - 1; k >= 0; --k)
+          if (probs[k] > 0) {
+            pick = k;
+            break;
+          }
+      // Confidence must be a probability: peak mass relative to the total,
+      // not the raw exp() value, otherwise flat distributions look certain.
+      cand.push_back({pmax / static_cast<float>(sum), j, pick});
     }
     std::sort(cand.begin(), cand.end(),
               [](const Cand& x, const Cand& y) { return x.conf > y.conf; });

@@ -40,9 +40,11 @@ struct LM {
   // Forward + CE, no gradients (for validation).
   float eval_batch(const LMBatch& b);
 
-  // Iterative parallel decoding.  Fills `out` with T_img codes.
+  // Iterative parallel decoding.  Fills `out` with T_img codes.  `top_k`
+  // restricts sampling to the k most likely codes (0 = full distribution);
+  // this removes low-probability colour noise and makes the sprites crisper.
   void generate(const std::vector<int>& text_ids, int steps, float cfg,
-                float temp, Rng& rng, std::vector<int>& out);
+                float temp, int top_k, Rng& rng, std::vector<int>& out);
 };
 
 }  // namespace king

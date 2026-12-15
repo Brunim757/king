@@ -2,6 +2,7 @@
 #include "king/nn.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -169,6 +170,55 @@ inline bool load_ckpt(const std::string& path, const std::vector<CkptEntry>& ps,
   if (step) *step = st;
   if (meta) *meta = m;
   return true;
+}
+
+// Reads only the header (step + architecture meta), without touching tensors.
+// Used by the sampler to configure itself from the checkpoint instead of
+// relying on command-line flags that must match the trained model.
+inline bool peek_ckpt(const std::string& path, uint64_t* step, std::string* meta) {
+  using namespace ckpt_detail;
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  char head[10];
+  if (std::fread(head, 1, 10, f) != 10 ||
+      std::memcmp(head, "KINGCKPT1\n", 10) != 0) {
+    std::fclose(f);
+    return false;
+  }
+  uint32_t has_opt = 0, mlen = 0;
+  uint64_t st = 0;
+  if (std::fread(&has_opt, 4, 1, f) != 1 || std::fread(&st, 8, 1, f) != 1 ||
+      std::fread(&mlen, 4, 1, f) != 1 || mlen > (1u << 20)) {
+    std::fclose(f);
+    return false;
+  }
+  std::string m(mlen, '\0');
+  if (mlen && std::fread(&m[0], 1, mlen, f) != mlen) {
+    std::fclose(f);
+    return false;
+  }
+  std::fclose(f);
+  (void)has_opt;
+  if (step) *step = st;
+  if (meta) *meta = m;
+  return true;
+}
+
+// Looks up an integer `key=value` in a checkpoint meta string.
+inline int meta_int(const std::string& meta, const std::string& key, int def) {
+  const std::string needle = key + "=";
+  size_t at = 0;
+  while ((at = meta.find(needle, at)) != std::string::npos) {
+    const bool boundary = at == 0 || meta[at - 1] == ' ';
+    if (boundary) {
+      const size_t v = at + needle.size();
+      char* end = nullptr;
+      const long n = std::strtol(meta.c_str() + v, &end, 10);
+      if (end && end != meta.c_str() + v) return static_cast<int>(n);
+    }
+    at += needle.size();
+  }
+  return def;
 }
 
 }  // namespace king

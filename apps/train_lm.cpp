@@ -53,8 +53,10 @@ bool load_codes(const std::string& path, std::vector<uint16_t>& codes) {
 void make_batch(const LM& lm, const std::vector<std::vector<int>>& prefixes,
                 const std::vector<uint16_t>& codes, int sample_base,
                 const std::vector<int>& idxs, Rng& rng, LMBatch& b,
-                int fixed_mask) {
+                int fixed_mask, bool flip) {
   const int T = lm.T(), TI = lm.T_img, TT = lm.T_txt;
+  const int side = static_cast<int>(std::lround(std::sqrt(TI)));
+  const bool can_flip = flip && side * side == TI;
   b.B = static_cast<int>(idxs.size());
   b.tok.resize(static_cast<size_t>(b.B) * T);
   b.target.resize(static_cast<size_t>(b.B) * TI);
@@ -69,8 +71,12 @@ void make_batch(const LM& lm, const std::vector<std::vector<int>>& prefixes,
     const int nm = fixed_mask > 0 ? fixed_mask : 1 + rng.randint(TI - 1);
     for (int j = 0; j < nm; ++j)
       std::swap(slots[j], slots[j + rng.randint(TI - j)]);
+    const bool mirror = can_flip && rng.uniform() < 0.5f;
     for (int j = 0; j < TI; ++j) {
-      const int code = codes[static_cast<size_t>(src) * TI + j];
+      // Mirroring the token grid doubles the effective corpus and is safe for
+      // centred sprites.  The caption does not describe left/right.
+      const int oj = mirror ? (j / side) * side + (side - 1 - j % side) : j;
+      const int code = codes[static_cast<size_t>(src) * TI + oj];
       b.target[static_cast<size_t>(s) * TI + j] = code;
       b.tok[static_cast<size_t>(s) * T + TT + j] = code;
     }
@@ -99,6 +105,7 @@ int main(int argc, char** argv) {
   const char* valcodes = argval(argc, argv, "--val-codes", "");
   const char* valcaptions = argval(argc, argv, "--val-captions", "");
   const char* out = argval(argc, argv, "--out", "runs/lm.bin");
+  const char* export_path = argval(argc, argv, "--export", "");
   const char* grid = argval(argc, argv, "--grid", "runs/lm_grid.png");
   const int batch = argi(argc, argv, "--batch", 16);
   const int target_steps = argi(argc, argv, "--steps", 1000000);
@@ -106,6 +113,9 @@ int main(int argc, char** argv) {
   const int log_every = argi(argc, argv, "--log", 10);
   const int val_every = argi(argc, argv, "--val-every", 500);
   const int grid_every = argi(argc, argv, "--grid-every", 1000);
+  const int val_n = argi(argc, argv, "--val-n", 8);
+  const int top_k = argi(argc, argv, "--top-k", 64);
+  const int flip = argi(argc, argv, "--flip", 0);
   const int seed = argi(argc, argv, "--seed", 1);
   const int filters = argi(argc, argv, "--filters", 0);
   const double lr = argf(argc, argv, "--lr", 2e-4);
@@ -162,15 +172,34 @@ int main(int argc, char** argv) {
   adam.lr = static_cast<float>(lr);
   adam.wd = static_cast<float>(wd);
   uint64_t step = 0;
-  const std::string meta = "lm vocab=" + std::to_string(lm.vocab) +
+  const std::string meta = "lm v=2 vocab=" + std::to_string(lm.vocab) +
                            " d=" + std::to_string(lm.d) +
                            " layers=" + std::to_string(lm.layers) +
+                           " heads=" + std::to_string(lm.heads) +
+                           " hidden=" + std::to_string(lm.hidden) +
+                           " T_txt=" + std::to_string(lm.T_txt) +
+                           " T_img=" + std::to_string(lm.T_img) +
                            " K=" + std::to_string(lm.K);
   if (resume) {
     std::string got;
     if (load_ckpt(out, entries, &step, &got, true)) {
-      std::printf("resumed %s at step %llu\n", out,
-                  static_cast<unsigned long long>(step));
+      const int md = meta_int(got, "d", lm.d);
+      const int ml = meta_int(got, "layers", lm.layers);
+      const int mh = meta_int(got, "heads", 4);
+      const int mhid = meta_int(got, "hidden", 512);
+      const int mtt = meta_int(got, "T_txt", 24);
+      const int mti = meta_int(got, "T_img", 64);
+      if (md != lm.d || ml != lm.layers || mh != lm.heads ||
+          mhid != lm.hidden || mtt != lm.T_txt || mti != lm.T_img) {
+        std::fprintf(stderr,
+                     "checkpoint architecture %s does not match requested "
+                     "d=%d layers=%d heads=%d hidden=%d T_txt=%d T_img=%d\n",
+                     got.c_str(), lm.d, lm.layers, lm.heads, lm.hidden,
+                     lm.T_txt, lm.T_img);
+        return 1;
+      }
+      std::printf("resumed %s at step %llu (%s)\n", out,
+                  static_cast<unsigned long long>(step), got.c_str());
     } else if (access(out, F_OK) == 0) {
       std::fprintf(stderr, "checkpoint %s exists but cannot be loaded; refusing "
                            "to start from scratch\n", out);
@@ -238,10 +267,12 @@ int main(int argc, char** argv) {
 
   // Fixed validation batch (deterministic 50% mask).
   LMBatch val_batch;
-  if (n_val >= 8) {
-    std::vector<int> vi(8);
+  const int nv = std::min(val_n, n_val);
+  if (nv >= 8) {
+    std::vector<int> vi(nv);
     std::iota(vi.begin(), vi.end(), 0);
-    make_batch(lm, val_prefixes, val_codes, 0, vi, rng, val_batch, 32);
+    make_batch(lm, val_prefixes, val_codes, 0, vi, rng, val_batch, 32, false);
+    std::printf("val batch %d images, fixed 32/64 mask\n", nv);
   }
 
   const std::vector<std::string> prompts = {
@@ -265,7 +296,7 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < batch; ++i) idxs[i] = order[pos++];
     LMBatch b;
-    make_batch(lm, prefixes, codes, 0, idxs, rng, b, 0);
+    make_batch(lm, prefixes, codes, 0, idxs, rng, b, 0, flip != 0);
     const float ce = lm.train_batch(b, static_cast<float>(cfg_drop), rng);
     adam.lr = static_cast<float>(lr) *
               std::min(1.f, static_cast<float>(step + 1) / 500.f);
@@ -295,7 +326,7 @@ int main(int argc, char** argv) {
       std::vector<std::vector<float>> sprites;
       for (const auto& ids : prompt_ids) {
         std::vector<int> gc;
-        lm.generate(ids, 8, 3.0f, 0.9f, rng, gc);
+        lm.generate(ids, 8, 3.0f, 0.9f, top_k, rng, gc);
         std::vector<float> px;
         vq.decode_codes(gc, px);
         sprites.push_back(std::move(px));
@@ -308,5 +339,11 @@ int main(int argc, char** argv) {
     if (save_every > 0 && step % save_every == 0) save();
   }
   if (!save()) return 1;
+  if (*export_path) {
+    if (save_ckpt(export_path, entries, step, meta, false))
+      std::printf("exported weights-only %s\n", export_path);
+    else
+      std::fprintf(stderr, "failed to export %s\n", export_path);
+  }
   return 0;
 }

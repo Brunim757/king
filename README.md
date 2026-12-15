@@ -17,9 +17,29 @@ dependency is OpenMP.
 - **Continuous training** on GitHub Actions from the latest checkpoint, on a
   cron schedule.
 
-## Modelo pronto (download)
+## King v2 (treino contínuo)
 
-Os checkpoints atuais ficam na release [`ckpt`](https://github.com/Brunim757/king/releases/tag/ckpt),
+A segunda geração está na release [`ckpt-v2`](https://github.com/Brunim757/king/releases/tag/ckpt-v2):
+
+- [`king-v2-model.zip`](https://github.com/Brunim757/king/releases/download/ckpt-v2/king-v2-model.zip) — modelo completo
+- `lm.bin` — MaskGIT com **12,1M de parâmetros** (`d=384`, 6 camadas, 8 heads, MLP 1536)
+- `vq.bin` — tokenizer VQ-VAE 8×8 (o mesmo tokenizer do v1)
+- `bpe.txt` — BPE de 2048 tokens
+
+```bash
+unzip king-v2-model.zip -d runs/v2
+./build/king_generate --bpe runs/v2/bpe.txt --vq runs/v2/vq.bin \
+  --lm runs/v2/lm.bin --prompt "dragão" --n 4 --steps 20 --cfg 5.0 \
+  --top-k 64 --colors 32 --out runs/v2/sample.png
+```
+
+O sampler lê a arquitetura do próprio checkpoint; não é preciso passar `--d`,
+`--layers` nem `--t-txt`. O v2 treina em paralelo ao v1
+(`.github/workflows/train_v2.yml`) sem misturar caches nem checkpoints.
+
+## Modelo v1 (download)
+
+Os checkpoints do v1 ficam na release [`ckpt`](https://github.com/Brunim757/king/releases/tag/ckpt),
 atualizada ao fim de cada treino:
 
 - [`king-model.zip`](https://github.com/Brunim757/king/releases/download/ckpt/king-model.zip) — os três arquivos abaixo juntos
@@ -33,7 +53,8 @@ da run do Actions. Depois de compilar:
 ```bash
 unzip king-model.zip -d runs/
 ./build/king_generate --bpe runs/bpe.txt --vq runs/vq.bin --lm runs/lm.bin \
-  --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --colors 32 --out runs/sample.png
+  --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --top-k 64 --colors 32 \
+  --out runs/sample.png
 ```
 
 `--prompt` accepts `|` to generate several prompts in one grid. Portuguese is
@@ -60,12 +81,21 @@ caption ──BPE──> text prefix ─┐
 quantisation with commitment loss, dead-code reseeding. NHWC layout with
 im2col GEMM so the phone and the CI runner use the same fast path.
 
-**Stage 2 — MaskGIT generator.** A bidirectional transformer (`d=128`, 4 layers,
-4 heads, MLP 512) over 24 text tokens followed by 64 image tokens. Training
-masks a random number of image tokens and predicts them with cross-entropy.
-Classifier-free guidance: the text prefix is dropped for 10% of examples, and
-sampling mixes conditional/unconditional logits. Sampling starts fully masked
-and unmasks the most confident positions over ~12 steps with a cosine schedule.
+**Stage 2 — MaskGIT generator.** A bidirectional transformer over a text prefix
+followed by 64 image tokens. Training masks a random number of image tokens and
+predicts them with cross-entropy. Classifier-free guidance: the text prefix is
+dropped for 10% of examples, and sampling mixes conditional/unconditional
+logits. Sampling starts fully masked and unmasks the most confident positions
+over ~20 steps with a cosine schedule.
+
+| version | text | transformer | params | release |
+| --- | --- | --- | --- | --- |
+| v1 | 24 tokens | `d=128`, 4 layers, 4 heads, MLP 512 | 1.5M | `ckpt` |
+| v2 | 32 tokens | `d=384`, 6 layers, 8 heads, MLP 1536 | 12.1M | `ckpt-v2` |
+
+The sampler restricts each step to the top-k most likely codes (`--top-k 64`
+by default), which removes low-probability colour noise. The confidence score
+is a real probability, so mask ordering is also less noisy than in v1.
 
 **Text.** Byte-level BPE trained on the captions (no `<unk>`; any language and
 typos are representable). Portuguese prompt words are mapped to the English
@@ -84,7 +114,12 @@ Real, downloaded, captioned datasets — nothing synthetic is checked in.
 zip, no PNG decoding) and balances train rows per subject. Fantasy/game
 subjects (`dragon`, `sword`, `knight`, `potion`, …) get a much larger cap so
 those prompts have real support. Azygod is mixed in at a fixed hash fraction.
-The result is packed once and cached by CI:
+
+`scripts/fetch_data_v2.py` uses a wider Angais cap and **all 172k native 32×32
+azygod icons**, and strips the `"pixel art icon of a …"` boilerplate from their
+captions. That gives the larger LM cleaner prompts such as `"mint green
+computer monitor"` and `"golden sword"`. The result is packed once and cached
+by CI (`data/` for v1, `data_v2/` for v2):
 
 - `data/images.raw` — `32*32*4` bytes per sprite
 - `data/captions.txt` — one caption per line, same order
@@ -93,25 +128,34 @@ The result is packed once and cached by CI:
 
 ## Training
 
-Everything runs on GitHub Actions (`.github/workflows/train.yml`) every 6 hours:
+Everything runs on GitHub Actions every 6 hours. Two independent pipelines
+share the same C++ code:
 
-1. restore dataset + checkpoint caches, build, run gradient checks;
-2. train the VQ tokenizer (60 min on the first run, frozen afterwards);
-3. recompute `codes.u16` only when the VQ checkpoint changed;
-4. train the MaskGIT LM for the rest of the job budget, resuming `runs/lm.bin`;
-5. sample a fixed prompt grid, upload previews + checkpoints as the workflow
-   artifact `king-<run_number>`, and back up `lm.bin`, `vq.bin`, `bpe.txt` and
-   `king-model.zip` to the `ckpt` release.
+| workflow | model | cache dir | release |
+| --- | --- | --- | --- |
+| `train.yml` | v1, 1.5M | `runs/` | `ckpt` |
+| `train_v2.yml` | v2, 12.1M | `runs/v2/` | `ckpt-v2` |
 
-Checkpoints and the dataset are stored in the Actions cache (and mirrored to the
-`ckpt` release). Training never restarts from scratch: if a checkpoint exists
-but cannot be loaded, the trainer refuses to run instead of silently
-reinitialising.
+Each run:
 
-Manual run with extra tokenizer work:
+1. restores dataset + checkpoint caches, builds, runs gradient checks;
+2. trains or freezes the VQ tokenizer;
+3. recomputes `codes.u16` only when the VQ checkpoint changed;
+4. trains the MaskGIT LM for the rest of the job budget, resuming the
+   checkpoint and refusing to start from scratch if it exists but is corrupt;
+5. samples a fixed prompt grid, uploads previews + weights as an artifact, and
+   backs the model up to the matching release.
+
+Checkpoints and the dataset are stored in the Actions cache and mirrored to the
+matching release (`ckpt` / `ckpt-v2`). Training never restarts from scratch: if
+a checkpoint exists but cannot be loaded, the trainer refuses to run instead of
+silently reinitialising.
+
+Manual runs:
 
 ```bash
 gh workflow run train.yml -f vq_minutes=60 -f fresh_codes=1
+gh workflow run train_v2.yml -f job_minutes=330
 ```
 
 Local (light) use:
@@ -125,7 +169,7 @@ cmake --build build -j
 ./build/king_train_vq --data data/images.raw --val data/val.raw --out runs/vq.bin --minutes 20
 ./build/king_dump_codes --images data/images.raw --vq runs/vq.bin --out data/codes.u16 --meta data/codes.meta
 ./build/king_train_lm --codes data/codes.u16 --captions data/captions.txt --bpe data/bpe.txt --vq runs/vq.bin --out runs/lm.bin --minutes 20
-./build/king_generate --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --colors 32 --out runs/sample.png
+./build/king_generate --prompt "dragão" --n 4 --steps 16 --cfg 4.0 --top-k 64 --colors 32 --out runs/sample.png
 ```
 
 ## Layout
@@ -139,5 +183,6 @@ include/king/bpe.hpp    byte-level BPE
 include/king/ckpt.hpp   checkpoint save/load (weights + AdamW moments + step)
 src/                    implementations + PNG I/O
 apps/                   trainers, dump/generate tools, benchmarks, gradcheck
-scripts/fetch_data.py   dataset download + packing
+scripts/fetch_data.py   dataset download + packing (v1)
+scripts/fetch_data_v2.py dataset v2: full native 32x32 azygod + clean captions
 ```

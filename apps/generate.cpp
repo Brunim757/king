@@ -169,10 +169,11 @@ int main(int argc, char** argv) {
   const char* vqpath = argval(argc, argv, "--vq", "runs/vq.bin");
   const char* lmpath = argval(argc, argv, "--lm", "runs/lm.bin");
   const int per_prompt = argi(argc, argv, "--n", 4);
-  const int steps = argi(argc, argv, "--steps", 8);
+  const int steps = argi(argc, argv, "--steps", 16);
   const int colors = argi(argc, argv, "--colors", 32);
+  const int top_k = argi(argc, argv, "--top-k", 64);
   const int seed = argi(argc, argv, "--seed", 1);
-  const double cfg = argf(argc, argv, "--cfg", 3.0);
+  const double cfg = argf(argc, argv, "--cfg", 4.0);
   const double temp = argf(argc, argv, "--temp", 0.9);
 
   Bpe bpe;
@@ -182,30 +183,43 @@ int main(int argc, char** argv) {
   }
   Rng rng(seed);
 
-  VQVAE vq;
-  vq.init(rng);
   uint64_t vs = 0;
   std::string vm;
+  if (!peek_ckpt(vqpath, &vs, &vm)) {
+    std::fprintf(stderr, "cannot read %s\n", vqpath);
+    return 1;
+  }
+  VQVAE vq;
+  vq.size = meta_int(vm, "size", 32);
+  vq.enc = meta_int(vm, "enc", 64);
+  vq.D = meta_int(vm, "D", 64);
+  vq.K = meta_int(vm, "K", 1024);
+  vq.init(rng);
   if (!load_ckpt(vqpath, vq_entries(vq), &vs, &vm, false)) {
     std::fprintf(stderr, "cannot load %s\n", vqpath);
     return 1;
   }
 
+  uint64_t ls = 0;
+  std::string lm_meta;
+  if (!peek_ckpt(lmpath, &ls, &lm_meta)) {
+    std::fprintf(stderr, "cannot read %s\n", lmpath);
+    return 1;
+  }
   LM lm;
   lm.vocab = bpe.vocab_size;
-  lm.K = 1024;
-  lm.T_img = 64;
-  lm.T_txt = argi(argc, argv, "--t-txt", 24);
-  lm.d = argi(argc, argv, "--d", 128);
-  lm.layers = argi(argc, argv, "--layers", 4);
-  lm.heads = argi(argc, argv, "--heads", 4);
-  lm.hidden = argi(argc, argv, "--hidden", 512);
+  lm.K = meta_int(lm_meta, "K", 1024);
+  lm.T_img = meta_int(lm_meta, "T_img", 64);
+  lm.T_txt = meta_int(lm_meta, "T_txt", argi(argc, argv, "--t-txt", 24));
+  lm.d = meta_int(lm_meta, "d", argi(argc, argv, "--d", 128));
+  lm.layers = meta_int(lm_meta, "layers", argi(argc, argv, "--layers", 4));
+  lm.heads = meta_int(lm_meta, "heads", argi(argc, argv, "--heads", 4));
+  lm.hidden = meta_int(lm_meta, "hidden", argi(argc, argv, "--hidden", 512));
   lm.pad_id = Bpe::PAD;
   lm.init(rng);
   std::vector<CkptEntry> entries;
   lm.params(entries);
-  uint64_t ls = 0;
-  if (!load_ckpt(lmpath, entries, &ls, &vm, false)) {
+  if (!load_ckpt(lmpath, entries, &ls, &lm_meta, false)) {
     std::fprintf(stderr, "cannot load %s\n", lmpath);
     return 1;
   }
@@ -236,7 +250,7 @@ int main(int argc, char** argv) {
       std::vector<int> codes;
       const double t0 = now_s();
       lm.generate(ids, steps, static_cast<float>(cfg), static_cast<float>(temp),
-                  rng, codes);
+                  top_k, rng, codes);
       std::vector<float> px;
       vq.decode_codes(codes, px);
       Image img = rgba_from_floats(px, vq.size, vq.size, 128);
