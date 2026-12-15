@@ -1,0 +1,7 @@
+build/
+data/*.raw
+data/*.txt
+data/*.bin
+runs/
+*.png
+!docs/*.png

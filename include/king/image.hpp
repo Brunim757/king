@@ -1,0 +1,31 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace king {
+
+// 8-bit RGBA image.  Sprites are square (32x32 in v1); keeping w/h explicit so
+// the same type can carry previews or dataset contact sheets.
+struct Image {
+  int w = 0, h = 0;
+  std::vector<uint8_t> px;  // RGBA, row-major
+
+  Image() = default;
+  Image(int w_, int h_) : w(w_), h(h_), px(static_cast<size_t>(w_) * h_ * 4, 0) {}
+
+  uint8_t* at(int x, int y) { return &px[(static_cast<size_t>(y) * w + x) * 4]; }
+  const uint8_t* at(int x, int y) const {
+    return &px[(static_cast<size_t>(y) * w + x) * 4];
+  }
+};
+
+// Minimal PNG writer (RGBA8, no external deps).  Uses stored deflate blocks so
+// there is no zlib dependency; files are larger than optimal but valid and the
+// sampler can write sprites directly.
+bool save_png(const std::string& path, const Image& img);
+
+// Read a raw RGBA buffer produced by scripts/fetch_data.py.
+bool load_raw_rgba(const std::string& path, int w, int h, Image& img);
+
+}  // namespace king
