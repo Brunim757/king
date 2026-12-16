@@ -10,8 +10,11 @@ name: train-v3
 #
 # Checkpoints live in runs/v3 and never mix with the v1 or v2 caches/releases.
 on:
+  # GitHub delays/skips short crons when it is busy, so fire often: any run
+  # that is still pending when a newer one is queued is replaced, and the
+  # survivor starts as soon as the current job frees the concurrency group.
   schedule:
-    - cron: "0 */4 * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       job_minutes:
