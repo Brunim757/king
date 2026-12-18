@@ -1,5 +1,6 @@
 #include "king/vq.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -15,9 +16,12 @@ void VQVAE::init(Rng& rng) {
   d2.init(enc, enc, 4, 2, 1, rng);    // 8 -> 16
   d3.init(enc, enc, 4, 2, 1, rng);    // 16 -> 32
   d4.init(enc, in_ch, 3, 1, 1, rng);  // 32 -> 32, rgb
-  // Codes live in the same space as encoder outputs but are not weight-decayed.
+  // Codes live in the same space as encoder outputs.  They are updated by EMA
+  // (see train_one) and checkpointed like any other tensor.
   code.init(static_cast<size_t>(K) * D, 2.f / std::sqrt(static_cast<float>(D)),
             rng, false);
+  code_n.init(K, 0.f, rng, false);
+  code_m.init(static_cast<size_t>(K) * D, 0.f, rng, false);
   hits.assign(K, 0);
   seen_buf.assign(K, 0);
   (void)H1;
@@ -32,7 +36,8 @@ void VQVAE::params(std::vector<Param*>& ps) {
   d2.params(ps);
   d3.params(ps);
   d4.params(ps);
-  ps.push_back(&code);
+  // `code` is not here on purpose: train_one updates it by EMA, and feeding it
+  // to AdamW is what collapsed the v3 codebook.
 }
 
 void VQVAE::encode(const float* img) {
@@ -55,12 +60,12 @@ void VQVAE::quantize() {
   idx.assign(P, 0);
   zq.assign(static_cast<size_t>(D) * P, 0.f);
   for (int p = 0; p < P; ++p) {
+    const float* zp = &ze[static_cast<size_t>(p) * D];
     int best = 0;
     float best_d = 1e30f;
-    const float* zp = &ze[static_cast<size_t>(p) * D];
     for (int k = 0; k < K; ++k) {
       const float* ck = &code.d[static_cast<size_t>(k) * D];
-      float d = 0;
+      float d = 0.f;
       for (int c = 0; c < D; ++c) {
         const float t = zp[c] - ck[c];
         d += t * t;
@@ -111,16 +116,25 @@ VQStats VQVAE::train_one(const float* img, float beta) {
   VQStats st;
 
   // L1 reconstruction.  d|e|/de = sign(e); then through tanh.
+  //
+  // The corpus has a transparent background: those pixels store rgb = -1, so
+  // an unmasked loss is minimised by painting *everything* -1.  tanh then
+  // saturates (|t| -> 1, derivative -> 0) and the rgb channels never recover:
+  // the decoder learns a perfect alpha silhouette and solid black sprites.
+  // Only opaque pixels count for rgb; alpha is scored everywhere.
   std::vector<float> dp4(rec.size());
-  double l1 = 0;
+  double l1 = 0, wsum = 0;
   for (size_t i = 0; i < rec.size(); ++i) {
     const float t = rec[i];
     const float e = t - img[i];
-    l1 += std::fabs(e);
+    float wgt = 1.f;
+    if ((i & 3u) != 3u && img[(i / 4) * 4 + 3] <= 0.f) wgt = 0.f;
+    l1 += wgt * std::fabs(e);
+    wsum += wgt;
     const float s = e > 0.f ? 1.f : (e < 0.f ? -1.f : 0.f);
-    dp4[i] = s * (1.f - t * t) / Npix;
+    dp4[i] = s * (1.f - t * t) * wgt / Npix;
   }
-  st.recon = static_cast<float>(l1 / rec.size());
+  st.recon = static_cast<float>(l1 / std::max(1.0, wsum));
 
   std::vector<float> dd3, dd2, dd1, dzq;
   dd3.resize(p3.size());
@@ -135,21 +149,51 @@ VQStats VQVAE::train_one(const float* img, float beta) {
   dzq.resize(ze.size());
   d1.backward(dd1.data(), dzq.data());
 
-  // Quantization: straight-through + commitment + codebook losses.
+  // Quantization: straight-through to the encoder, EMA towards the encoder
+  // cluster means for the codebook (there is no codebook gradient at all).
+  // The commitment term uses zq (the code each position was actually
+  // quantized to, snapshotted in quantize()) so it does not see the codebook
+  // move under its feet during this pass.
   std::vector<float> dze(ze.size());
   const float beta2 = 2.f * beta / static_cast<float>(Nz);
-  const float cb2 = 2.f / static_cast<float>(Nz);
   double vq_sum = 0;
   for (int p = 0; p < P; ++p) {
-    const int k = idx[p];
-    float* cg = &code.g[static_cast<size_t>(k) * D];
-    const float* ck = &code.d[static_cast<size_t>(k) * D];
     for (int c = 0; c < D; ++c) {
       const size_t at = static_cast<size_t>(p) * D + c;
       const float diff = ze[at] - zq[at];
       vq_sum += static_cast<double>(diff) * diff;
       dze[at] = dzq[at] + beta2 * diff;
-      cg[c] += cb2 * (ck[c] - ze[at]);
+    }
+  }
+  // Codebook EMA: one update per distinct code used by this image, weighted by
+  // how many positions chose it (standard VQ-VAE EMA with decay per image).
+  const float decay = ema_decay;
+  std::vector<float> sum(D, 0.f);
+  for (int p = 0; p < P; ++p) {
+    const int k = idx[p];
+    bool seen = false;
+    for (int q = 0; q < p; ++q)
+      if (idx[q] == k) {
+        seen = true;
+        break;
+      }
+    if (seen) continue;
+    int cnt = 0;
+    for (int c = 0; c < D; ++c) sum[c] = 0.f;
+    for (int q = p; q < P; ++q) {
+      if (idx[q] != k) continue;
+      ++cnt;
+      for (int c = 0; c < D; ++c)
+        sum[c] += ze[static_cast<size_t>(q) * D + c];
+    }
+    float* nk = &code_n.d[k];
+    *nk = *nk * decay + (1.f - decay) * static_cast<float>(cnt);
+    float* mk = &code_m.d[static_cast<size_t>(k) * D];
+    float* ck = &code.d[static_cast<size_t>(k) * D];
+    const float inv = 1.f / (*nk + 1e-6f);
+    for (int c = 0; c < D; ++c) {
+      mk[c] = mk[c] * decay + (1.f - decay) * sum[c];
+      ck[c] = mk[c] * inv;
     }
   }
   st.vq = static_cast<float>(vq_sum / Nz);
@@ -217,6 +261,7 @@ std::vector<CkptEntry> vq_entries(VQVAE& m) {
       {"d1.w", &m.d1.w}, {"d1.b", &m.d1.b}, {"d2.w", &m.d2.w},
       {"d2.b", &m.d2.b}, {"d3.w", &m.d3.w}, {"d3.b", &m.d3.b},
       {"d4.w", &m.d4.w}, {"d4.b", &m.d4.b}, {"code", &m.code},
+      {"code_n", &m.code_n}, {"code_m", &m.code_m},
   };
 }
 

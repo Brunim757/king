@@ -29,11 +29,15 @@ do v3 errava L1 ≈ 0,07–0,10 e apagava detalhe. O v4 ataca o teto:
   azygod (legendas com cor) + os tiles de fantasia 32×32 do DCSS rltiles
   (domínio público: dragões, espadas, poções, armaduras, monstros). Alpha
   binário em 128 — sombras semitransparentes não viram mancha cinza.
-- **tokenizer refeito**: `enc=128`, `D=64`, `K=512`, e uma camada 3×3 em
-  32×32 depois do upsample, que mata o xadrez do decoder antigo.
+- **tokenizer refeito**: `enc=128`, `D=64`, `K=128`, e uma camada 3×3 em
+  32×32 depois do upsample, que mata o xadrez do decoder antigo. O codebook usa
+  EMA (os códigos seguem a média dos latents atribuídos, não um passo de Adam) e
+  re-semeia códigos mortos. A perda de reconstrução ignora o RGB dos pixels
+  transparentes: sem isso o decoder pinta tudo de preto, o `tanh` satura e a cor
+  nunca aparece (foi o que aconteceu no primeiro run do v4).
 - **LM de ~2,4M** com a mesma arquitetura do v3 (`d=192`, 4 camadas, 6 heads,
   MLP 768) e **warm-start** dos blocos + embeddings de texto do `ckpt-v3`;
-  só os embeddings de código e o head (K=512) nascem novos.
+  só os embeddings de código e o head (K=128) nascem novos.
 
 O estágio do VQ se aposenta sozinho (val L1 ≤ 0,05 ou 80k passos) gravando
 `runs/v4/vq.done`; a partir daí o run inteiro vai para o LM. Release:
@@ -131,7 +135,7 @@ caption ──BPE──> text prefix ─┐
 ```
 
 **Stage 1 — VQ-VAE tokenizer.** Conv encoder `32×32×4 -> 8×8×64`, codebook
-`K=1024` (v4: encoder 128 channels, `K=512`), conv-transpose decoder plus a
+`K=1024` (v4: encoder 128 channels, `K=128`), conv-transpose decoder plus a
 full-resolution 3×3 refinement layer in v4. L1 reconstruction, straight-through
 quantisation with commitment loss, dead-code reseeding. NHWC layout with
 im2col GEMM so the phone and the CI runner use the same fast path.
@@ -148,7 +152,7 @@ over ~20 steps with a cosine schedule.
 | v1 | 24 tokens | `d=128`, 4 layers, 4 heads, MLP 512 | 1.5M | `ckpt` |
 | v2 | 32 tokens | `d=384`, 6 layers, 8 heads, MLP 1536 | 12.1M | `ckpt-v2` |
 | v3 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768 | 2.6M | `ckpt-v3` |
-| v4 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768, `K=512` | 2.4M | `ckpt-v4` |
+| v4 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768, `K=128` | 2.4M | `ckpt-v4` |
 
 The sampler restricts each step to the top-k most likely codes (`--top-k 64`
 by default), which removes low-probability colour noise. The confidence score

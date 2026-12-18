@@ -173,6 +173,27 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // Fresh start: seed the codebook with real encoder outputs instead of random
+  // vectors, so no code starts far from the latent distribution.
+  if (step == 0) {
+    std::vector<float> buf;
+    const int want = std::min(train.n, vq.K);
+    for (int k = 0; k < want; ++k) {
+      const int si = rng.randint(train.n);
+      normalize(train.get(si), vq.size, buf);
+      vq.count_hits = false;
+      vq.encode(buf.data());
+      vq.count_hits = true;
+      const int p = rng.randint(vq.L * vq.L);
+      float* ck = &vq.code.d[static_cast<size_t>(k) * vq.D];
+      float* mk = &vq.code_m.d[static_cast<size_t>(k) * vq.D];
+      for (int c = 0; c < vq.D; ++c) ck[c] = vq.ze[static_cast<size_t>(p) * vq.D + c];
+      for (int c = 0; c < vq.D; ++c) mk[c] = ck[c];
+      vq.code_n.d[k] = 1.f;
+    }
+    std::printf("codebook seeded from %d encoder outputs\n", want);
+  }
+
   const double t0 = now_s();
   const double budget = minutes > 0 ? minutes * 60.0 : 1e18;
 
@@ -247,25 +268,32 @@ int main(int argc, char** argv) {
     }
 
     if (restart_every > 0 && step % static_cast<uint64_t>(restart_every) == 0) {
-      int dead = 0;
+      std::vector<int> dead_ids;
       for (int k = 0; k < vq.K; ++k)
-        if (vq.hits[k] == 0) ++dead;
+        if (vq.hits[k] == 0) dead_ids.push_back(k);
+      const int dead = static_cast<int>(dead_ids.size());
       if (dead > 0) {
-        // Re-seed dead codes from real encoder outputs plus noise, so they can
-        // win positions again instead of sitting unused forever.
+        // Re-seed dead codes from real encoder outputs: encode a few random
+        // images and hand out their latent positions (with a little noise).
+        // One encode yields L*L=64 distinct seeds, so this is cheap.
+        const int want = std::min(dead, 4 * vq.L * vq.L);
+        std::vector<float> rbuf;
         int fixed = 0;
-        for (int k = 0; k < vq.K && fixed < 64; ++k) {
-          if (vq.hits[k] != 0) continue;
-          const auto& src = bnorm[rng.randint(batch)];
+        for (size_t di = 0; di < dead_ids.size() && fixed < want;) {
+          normalize(train.get(order[rng.randint(train.n)]), vq.size, rbuf);
           vq.count_hits = false;
-          vq.encode(src.data());
+          vq.encode(rbuf.data());
           vq.count_hits = true;
-          const int p = rng.randint(vq.L * vq.L);
-          float* ck = &vq.code.d[static_cast<size_t>(k) * vq.D];
-          for (int c = 0; c < vq.D; ++c)
-            ck[c] = vq.ze[static_cast<size_t>(p) * vq.D + c] +
-                    0.1f * rng.normal();
-          ++fixed;
+          for (int p = 0; p < vq.L * vq.L && fixed < want; ++p, ++di, ++fixed) {
+            const int k = dead_ids[di];
+            float* ck = &vq.code.d[static_cast<size_t>(k) * vq.D];
+            float* mk = &vq.code_m.d[static_cast<size_t>(k) * vq.D];
+            for (int c = 0; c < vq.D; ++c)
+              ck[c] = vq.ze[static_cast<size_t>(p) * vq.D + c] +
+                      0.05f * rng.normal();
+            for (int c = 0; c < vq.D; ++c) mk[c] = ck[c];
+            vq.code_n.d[k] = 1.f;
+          }
         }
         std::printf("codebook: %d dead codes, reseeded %d\n", dead, fixed);
       }

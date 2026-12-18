@@ -8,7 +8,7 @@ name: train-v4
 #
 #   * data_v4: azygod (crisp 32x32 icons, colour-rich captions) + DCSS rltiles
 #     (public-domain native 32x32 fantasy tiles), binary alpha, no upscales.
-#   * VQ: enc 128, D 64, K 512, plus a full-resolution 3x3 refinement layer.
+#   * VQ: enc 128, D 64, K 128, plus a full-resolution 3x3 refinement layer.
 #   * LM: same tiny 2.39M/192d transformer (warm-started from the published v3
 #     blocks + text embeddings) with K=512 code embeddings.
 #
@@ -47,7 +47,7 @@ env:
   THREADS: "4"
   VQ_ENC: "128"
   VQ_D: "64"
-  VQ_K: "512"
+  VQ_K: "128"
   VQ_STEPS: "80000"
   VQ_STOP_L1: "0.05"
 
