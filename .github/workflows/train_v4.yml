@@ -103,8 +103,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: runs/v4
-          key: king-v4-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: king-v4-ckpt-
+          key: king-v4b-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: king-v4b-ckpt-
 
       - name: Bootstrap BPE and v3 warm-start
         run: |
@@ -171,7 +171,7 @@ jobs:
             step=none
           fi
           manifest=$(sha1sum data_v4/.manifest | cut -c1-12)
-          echo "key=king-v4-codes-${manifest}-${step}" >> "$GITHUB_OUTPUT"
+          echo "key=king-v4b-codes-${manifest}-${step}" >> "$GITHUB_OUTPUT"
 
       - name: Restore v4 codes
         id: codescache
@@ -298,4 +298,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: runs/v4
-          key: king-v4-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}
+          key: king-v4b-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}

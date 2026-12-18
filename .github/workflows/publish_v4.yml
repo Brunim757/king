@@ -23,9 +23,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: runs/v4
-          key: king-v4-ckpt-publish-${{ github.run_id }}
+          key: king-v4b-ckpt-publish-${{ github.run_id }}
           restore-keys: |
-            king-v4-ckpt-final-
+            king-v4b-ckpt-final-
 
       - name: Collect model files
         run: |
