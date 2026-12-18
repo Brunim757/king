@@ -1,0 +1,301 @@
+name: train-v4
+
+# King v4: native 32x32 sprites + a rebuilt tokenizer, then the tiny MaskGIT LM.
+#
+# v3's corpus was 74% Angais 16x16 stretched 2x with NEAREST, and its VQ
+# decoder only had a transposed-conv upsampler: sprites came out soft and
+# blocky and the 1024-code book was mostly unused.  v4 fixes the ceiling:
+#
+#   * data_v4: azygod (crisp 32x32 icons, colour-rich captions) + DCSS rltiles
+#     (public-domain native 32x32 fantasy tiles), binary alpha, no upscales.
+#   * VQ: enc 128, D 64, K 512, plus a full-resolution 3x3 refinement layer.
+#   * LM: same tiny 2.39M/192d transformer (warm-started from the published v3
+#     blocks + text embeddings) with K=512 code embeddings.
+#
+# Stage 1 (VQ) self-terminates when val L1 <= 0.05 or at 80k steps and drops
+# runs/v4/vq.done, so the LM stage takes over from then on.  Every stage
+# resumes from runs/v4/*.bin; nothing is ever restarted from scratch.
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      job_minutes:
+        description: "Wall-clock budget for this job"
+        default: "330"
+      vq_minutes:
+        description: "Cap for the VQ stage while it is not done"
+        default: "150"
+      lm_minutes:
+        description: "Cap LM training (0 = use the remaining budget)"
+        default: "0"
+  push:
+    branches: [master]
+    paths: [".github/workflows/train_v4.yml"]
+
+concurrency:
+  group: king-v4-train
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  JOB_MINUTES: ${{ github.event.inputs.job_minutes || '330' }}
+  VQ_MINUTES_IN: ${{ github.event.inputs.vq_minutes || '150' }}
+  LM_MINUTES_IN: ${{ github.event.inputs.lm_minutes || '0' }}
+  THREADS: "4"
+  VQ_ENC: "128"
+  VQ_D: "64"
+  VQ_K: "512"
+  VQ_STEPS: "80000"
+  VQ_STOP_L1: "0.05"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start clock
+        run: |
+          echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          mkdir -p runs/v4 data_v4
+
+      - name: Python deps
+        run: python3 -m pip install --quiet --disable-pip-version-check numpy pillow pyarrow
+
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ./build/king_gradcheck
+
+      - name: Restore dataset cache
+        id: datacache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_v4/images.raw
+            data_v4/captions.txt
+            data_v4/val.raw
+            data_v4/val.txt
+            data_v4/.manifest
+          key: king-v4-data-${{ hashFiles('scripts/fetch_data_v4.py', 'scripts/fetch_data.py', 'scripts/fetch_data_v2.py') }}
+
+      - name: Fetch dataset v4
+        run: python3 scripts/fetch_data_v4.py --out data_v4
+
+      - name: Save dataset cache
+        if: steps.datacache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data_v4/images.raw
+            data_v4/captions.txt
+            data_v4/val.raw
+            data_v4/val.txt
+            data_v4/.manifest
+          key: king-v4-data-${{ hashFiles('scripts/fetch_data_v4.py', 'scripts/fetch_data.py', 'scripts/fetch_data_v2.py') }}
+
+      - name: Restore checkpoints
+        uses: actions/cache/restore@v4
+        with:
+          path: runs/v4
+          key: king-v4-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: king-v4-ckpt-
+
+      - name: Bootstrap BPE and v3 warm-start
+        run: |
+          if [ ! -s runs/v4/bpe.txt ]; then
+            if [ -s runs/v4/lm.bin ]; then
+              echo "LM checkpoint exists but bpe.txt is missing; refusing to remap token ids"
+              exit 1
+            fi
+            echo "reusing the v3 BPE so the warm-started text embeddings stay aligned"
+            curl -fL --retry 3 \
+              https://github.com/Brunim757/king/releases/download/ckpt-v3/bpe.txt \
+              -o runs/v4/bpe.txt
+          fi
+          if [ ! -s runs/v4/lm.bin ] && [ ! -s v3_init_lm.bin ]; then
+            echo "fetching v3 LM weights for warm-start"
+            curl -fL --retry 3 \
+              https://github.com/Brunim757/king/releases/download/ckpt-v3/lm.bin \
+              -o v3_init_lm.bin
+          fi
+
+      - name: Stage 1 - native 32x32 tokenizer
+        id: vq
+        run: |
+          mkdir -p runs/v4
+          if [ -s runs/v4/vq.done ]; then
+            echo "VQ already done ($(tr '\n' ' ' < runs/v4/vq.done))"
+            echo "VQ_TRAINED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          elapsed=$(( $(date +%s) - START_EPOCH ))
+          remain=$(( JOB_MINUTES * 60 - elapsed - 2400 ))
+          vq_min=$(( remain / 60 ))
+          if [ "$VQ_MINUTES_IN" -gt 0 ] && [ "$VQ_MINUTES_IN" -lt "$vq_min" ]; then
+            vq_min="$VQ_MINUTES_IN"
+          fi
+          if [ "$vq_min" -lt 5 ]; then
+            echo "skipping VQ: only ${vq_min} min left"
+            echo "VQ_TRAINED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "training v4 VQ for $vq_min minutes (enc=$VQ_ENC D=$VQ_D K=$VQ_K)"
+          ./build/king_train_vq \
+            --data data_v4/images.raw --val data_v4/val.raw \
+            --out runs/v4/vq.bin --grid runs/v4/vq_grid.png \
+            --enc "$VQ_ENC" --D "$VQ_D" --K "$VQ_K" \
+            --batch 16 --steps "$VQ_STEPS" --minutes "$vq_min" \
+            --lr 2e-4 --warmup 300 --beta 0.25 \
+            --save 250 --log 20 --val-every 250 --restart-every 400 \
+            --stop-l1 "$VQ_STOP_L1" --threads "$THREADS" | tee runs/v4/vq_log.txt
+          ./build/king_ckpt_info runs/v4/vq.bin | tee runs/v4/vq_info.txt
+          vq_step=$(awk '/^step /{print $2}' runs/v4/vq_info.txt)
+          val_l1=$(grep "val L1" runs/v4/vq_log.txt | tail -1 | awk '{print $3}')
+          if grep -q "TARGET_REACHED" runs/v4/vq_log.txt || [ "$vq_step" -ge "$VQ_STEPS" ]; then
+            echo "step=$vq_step val_l1=${val_l1:-?}" > runs/v4/vq.done
+            echo "VQ stage finished: step=$vq_step val_l1=${val_l1:-?}"
+          fi
+
+      - name: Resolve code cache key
+        id: codes
+        run: |
+          if [ -s runs/v4/vq.bin ]; then
+            step=$(./build/king_ckpt_info runs/v4/vq.bin | awk '/^step /{print $2}')
+          else
+            step=none
+          fi
+          manifest=$(sha1sum data_v4/.manifest | cut -c1-12)
+          echo "key=king-v4-codes-${manifest}-${step}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore v4 codes
+        id: codescache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_v4/codes.u16
+            data_v4/codes.meta
+            data_v4/val_codes.u16
+            data_v4/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Freeze v4 codes
+        run: |
+          [ -s runs/v4/vq.bin ] || { echo "no vq yet"; exit 0; }
+          step=$(./build/king_ckpt_info runs/v4/vq.bin | awk '/^step /{print $2}')
+          imgs=$(( $(stat -c%s data_v4/images.raw) / 4096 ))
+          have=0
+          if [ -s data_v4/codes.u16 ] && [ -s data_v4/codes.meta ] && [ "$(cat data_v4/codes.meta)" = "$step" ]; then
+            have=$(( $(stat -c%s data_v4/codes.u16) / 128 ))
+          fi
+          if [ "$have" -eq "$imgs" ]; then
+            echo "codes up to date: $imgs sprites at VQ step $step"
+          else
+            echo "dumping codes for $imgs sprites (was $have) at VQ step $step"
+            ./build/king_dump_codes --images data_v4/images.raw --vq runs/v4/vq.bin \
+              --out data_v4/codes.u16 --meta data_v4/codes.meta --threads "$THREADS"
+          fi
+          if [ ! -s data_v4/val_codes.u16 ] || [ "$(cat data_v4/val_codes.meta 2>/dev/null)" != "$step" ]; then
+            ./build/king_dump_codes --images data_v4/val.raw --vq runs/v4/vq.bin \
+              --out data_v4/val_codes.u16 --meta data_v4/val_codes.meta --threads "$THREADS"
+          fi
+          echo "CODES_OK=1" >> "$GITHUB_ENV"
+
+      - name: Save v4 codes
+        if: steps.codescache.outputs.cache-hit != 'true' && env.CODES_OK == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data_v4/codes.u16
+            data_v4/codes.meta
+            data_v4/val_codes.u16
+            data_v4/val_codes.meta
+          key: ${{ steps.codes.outputs.key }}
+
+      - name: Stage 2 - tiny MaskGIT LM (warm-started from v3)
+        id: lm
+        run: |
+          if [ ! -s runs/v4/vq.bin ] || [ ! -s data_v4/codes.u16 ]; then
+            echo "no frozen codes yet; skipping LM"
+            exit 0
+          fi
+          elapsed=$(( $(date +%s) - START_EPOCH ))
+          remain=$(( JOB_MINUTES * 60 - elapsed - 600 ))
+          lm_min=$(( remain / 60 ))
+          if [ "$LM_MINUTES_IN" -gt 0 ] && [ "$LM_MINUTES_IN" -lt "$lm_min" ]; then
+            lm_min="$LM_MINUTES_IN"
+          fi
+          if [ "$lm_min" -lt 5 ]; then
+            echo "skipping LM: only ${lm_min} min left"
+            exit 0
+          fi
+          init=()
+          if [ ! -s runs/v4/lm.bin ] && [ -s v3_init_lm.bin ]; then
+            init=(--init-from v3_init_lm.bin)
+          fi
+          echo "training v4 LM for $lm_min minutes"
+          ./build/king_train_lm \
+            --codes data_v4/codes.u16 --captions data_v4/captions.txt \
+            --bpe runs/v4/bpe.txt --vq runs/v4/vq.bin \
+            --val-codes data_v4/val_codes.u16 --val-captions data_v4/val.txt \
+            --out runs/v4/lm.bin --export runs/v4/lm_weights.bin \
+            --grid runs/v4/lm_grid.png \
+            --k "$VQ_K" \
+            --batch 16 --steps 100000000 --minutes "$lm_min" \
+            --lr 3e-4 --wd 0.01 --cfg-drop 0.1 --t-txt 24 \
+            --d 192 --layers 4 --heads 6 --hidden 768 \
+            --val-n 64 --flip 1 --top-k 64 \
+            --save 500 --log 10 --val-every 250 --grid-every 1000 \
+            --threads "$THREADS" "${init[@]}"
+          ./build/king_ckpt_info runs/v4/lm.bin | tee runs/v4/lm_info.txt
+
+      - name: Sample sprites
+        if: hashFiles('runs/v4/lm.bin') != '' && hashFiles('data_v4/codes.u16') != ''
+        run: |
+          mkdir -p runs/v4/samples
+          ./build/king_generate \
+            --bpe runs/v4/bpe.txt --vq runs/v4/vq.bin --lm runs/v4/lm.bin \
+            --prompt "dragão vermelho|espada dourada|poção azul|mago roxo|escudo de prata|baú de tesouro|cavaleiro negro|estrela|dragão de fogo|espada longa|potion|fire dragon|long sword|kite shield|elven archer|red dragon" \
+            --n 2 --steps 20 --cfg 5.0 --temp 0.9 --top-k 64 --colors 32 \
+            --out runs/v4/samples.png --dir runs/v4/samples
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### King v4 training"
+            echo ""
+            echo "- job budget: ${JOB_MINUTES} min, elapsed: $(( ($(date +%s) - START_EPOCH) / 60 )) min"
+            [ -s runs/v4/vq.done ] && echo "- VQ done: $(cat runs/v4/vq.done)"
+            [ -s runs/v4/vq_info.txt ] && echo "- VQ: $(tr '\n' ' ' < runs/v4/vq_info.txt)"
+            [ -s runs/v4/vq_log.txt ] && echo "- VQ last val: $(grep 'val L1' runs/v4/vq_log.txt | tail -1)"
+            [ -s runs/v4/lm_info.txt ] && echo "- LM: $(tr '\n' ' ' < runs/v4/lm_info.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -l runs/v4 || true
+
+      - name: Upload v4 previews + weights
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-v4-${{ github.run_number }}
+          path: |
+            runs/v4/*.png
+            runs/v4/*.txt
+            runs/v4/lm_weights.bin
+            runs/v4/vq.bin
+            runs/v4/bpe.txt
+            runs/v4/samples/*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Save v4 checkpoints
+        if: always() && (hashFiles('runs/v4/lm.bin') != '' || hashFiles('runs/v4/vq.bin') != '')
+        uses: actions/cache/save@v4
+        with:
+          path: runs/v4
+          key: king-v4-ckpt-final-${{ github.run_id }}-${{ github.run_attempt }}

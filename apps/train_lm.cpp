@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
   const char* valcodes = argval(argc, argv, "--val-codes", "");
   const char* valcaptions = argval(argc, argv, "--val-captions", "");
   const char* out = argval(argc, argv, "--out", "runs/lm.bin");
+  const char* init_from = argval(argc, argv, "--init-from", "");
   const char* export_path = argval(argc, argv, "--export", "");
   const char* grid = argval(argc, argv, "--grid", "runs/lm_grid.png");
   const int batch = argi(argc, argv, "--batch", 16);
@@ -149,7 +150,7 @@ int main(int argc, char** argv) {
   Rng rng(seed);
   LM lm;
   lm.vocab = bpe.vocab_size;
-  lm.K = 1024;
+  lm.K = argi(argc, argv, "--k", 1024);
   lm.T_img = 64;
   lm.T_txt = argi(argc, argv, "--t-txt", 24);
   lm.d = argi(argc, argv, "--d", 128);
@@ -158,6 +159,14 @@ int main(int argc, char** argv) {
   lm.hidden = argi(argc, argv, "--hidden", 512);
   lm.pad_id = Bpe::PAD;
   lm.init(rng);
+  {
+    int mx = 0;
+    for (uint16_t c : codes) mx = std::max(mx, static_cast<int>(c));
+    if (mx >= lm.K) {
+      std::fprintf(stderr, "codes go up to %d but LM K=%d (wrong --k?)\n", mx, lm.K);
+      return 1;
+    }
+  }
 
   std::vector<CkptEntry> entries;
   lm.params(entries);
@@ -208,6 +217,17 @@ int main(int argc, char** argv) {
       std::printf("no checkpoint at %s, starting fresh\n", out);
     }
   }
+  if (step == 0 && *init_from) {
+    // Warm start: copy every tensor whose name and shape match (all transformer
+    // blocks + text embeddings) and leave the image code embeddings/head fresh.
+    const int copied = load_ckpt_partial(init_from, entries, nullptr, nullptr);
+    if (copied < 0) {
+      std::fprintf(stderr, "cannot warm-start from %s\n", init_from);
+      return 1;
+    }
+    std::printf("warm-started %d/%zu tensors from %s (step %llu)\n", copied,
+                entries.size(), init_from, static_cast<unsigned long long>(step));
+  }
   if (step >= static_cast<uint64_t>(target_steps)) {
     std::printf("already at step %llu\n", static_cast<unsigned long long>(step));
     return 0;
@@ -233,9 +253,15 @@ int main(int argc, char** argv) {
   bool have_vq = false;
   {
     Rng vrng(1);
-    vq.init(vrng);
     uint64_t vstep = 0;
     std::string vm;
+    if (peek_ckpt(vqpath, &vstep, &vm)) {
+      vq.size = meta_int(vm, "size", 32);
+      vq.enc = meta_int(vm, "enc", 64);
+      vq.D = meta_int(vm, "D", 64);
+      vq.K = meta_int(vm, "K", 1024);
+    }
+    vq.init(vrng);
     have_vq = load_ckpt(vqpath, vq_entries(vq), &vstep, &vm, false);
     if (have_vq)
       std::printf("decoder loaded from %s (step %llu)\n", vqpath,

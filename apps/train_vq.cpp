@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
   const int seed = argi(argc, argv, "--seed", 1);
   const double beta = argf(argc, argv, "--beta", 0.25);
   const double minutes = argf(argc, argv, "--minutes", 0);
+  const double stop_l1 = argf(argc, argv, "--stop-l1", 0.0);
   const bool resume = argi(argc, argv, "--resume", 1) != 0;
 #ifdef _OPENMP
   const int threads = argi(argc, argv, "--threads", 4);
@@ -133,6 +134,9 @@ int main(int argc, char** argv) {
 
   Rng rng(seed);
   VQVAE vq;
+  vq.enc = argi(argc, argv, "--enc", 64);
+  vq.D = argi(argc, argv, "--D", 64);
+  vq.K = argi(argc, argv, "--K", 1024);
   vq.init(rng);
 
   std::vector<Param*> ps;
@@ -144,7 +148,11 @@ int main(int argc, char** argv) {
   adam.wd = static_cast<float>(argf(argc, argv, "--wd", 0.0));
 
   uint64_t step = 0;
-  const std::string meta = "vq size=32 enc=64 D=64 K=1024 L=8";
+  const std::string meta = "vq size=" + std::to_string(vq.size) +
+                           " enc=" + std::to_string(vq.enc) +
+                           " D=" + std::to_string(vq.D) +
+                           " K=" + std::to_string(vq.K) +
+                           " L=" + std::to_string(vq.L);
   if (resume) {
     std::string got;
     if (load_ckpt(out, vq_entries(vq), &step, &got, true)) {
@@ -255,7 +263,7 @@ int main(int argc, char** argv) {
           const int p = rng.randint(vq.L * vq.L);
           float* ck = &vq.code.d[static_cast<size_t>(k) * vq.D];
           for (int c = 0; c < vq.D; ++c)
-            ck[c] = vq.ze[static_cast<size_t>(c) * vq.L * vq.L + p] +
+            ck[c] = vq.ze[static_cast<size_t>(p) * vq.D + c] +
                     0.1f * rng.normal();
           ++fixed;
         }
@@ -272,6 +280,12 @@ int main(int argc, char** argv) {
         std::printf("  wrote %s\n", grid);
       }
       std::fflush(stdout);
+      if (stop_l1 > 0 && vl <= stop_l1) {
+        std::printf("TARGET_REACHED val L1 %.4f <= %.4f at step %llu\n", vl, stop_l1,
+                    static_cast<unsigned long long>(step));
+        save();
+        return 0;
+      }
     }
 
     if (save_every > 0 && step % save_every == 0) save();

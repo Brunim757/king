@@ -39,9 +39,17 @@ int main(int argc, char** argv) {
 
   Rng rng(1);
   VQVAE proto;
-  proto.init(rng);
   uint64_t step = 0;
   std::string m;
+  if (!peek_ckpt(vqpath, &step, &m)) {
+    std::fprintf(stderr, "cannot read %s\n", vqpath);
+    return 1;
+  }
+  proto.size = meta_int(m, "size", 32);
+  proto.enc = meta_int(m, "enc", 64);
+  proto.D = meta_int(m, "D", 64);
+  proto.K = meta_int(m, "K", 1024);
+  proto.init(rng);
   if (!load_ckpt(vqpath, vq_entries(proto), &step, &m, false)) {
     std::fprintf(stderr, "cannot load %s\n", vqpath);
     return 1;

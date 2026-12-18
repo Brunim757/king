@@ -5,3 +5,5 @@ data/*.bin
 runs/
 *.png
 !docs/*.png
+__pycache__/
+*.pyc

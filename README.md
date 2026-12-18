@@ -17,7 +17,36 @@ dependency is OpenMP.
 - **Continuous training** on GitHub Actions from the latest checkpoint, on a
   cron schedule.
 
-## King v3 (treino contínuo, ativo)
+## King v4 (nativo 32×32, ativo)
+
+O v3 travou num teto que não era falta de treino: 74% do corpus era Angais
+**16×16 esticado 2× com NEAREST** (o modelo aprendia blocos de 2×2), o decoder
+do VQ só tinha upsampling por convolução transposta (borrava a saída) e o
+codebook de 1024 usava ~12% dos códigos. Medido em sprites nativos 32×32, o VQ
+do v3 errava L1 ≈ 0,07–0,10 e apagava detalhe. O v4 ataca o teto:
+
+- **dados nativos 32×32** (`scripts/fetch_data_v4.py`): todos os ícones 32×32 do
+  azygod (legendas com cor) + os tiles de fantasia 32×32 do DCSS rltiles
+  (domínio público: dragões, espadas, poções, armaduras, monstros). Alpha
+  binário em 128 — sombras semitransparentes não viram mancha cinza.
+- **tokenizer refeito**: `enc=128`, `D=64`, `K=512`, e uma camada 3×3 em
+  32×32 depois do upsample, que mata o xadrez do decoder antigo.
+- **LM de ~2,4M** com a mesma arquitetura do v3 (`d=192`, 4 camadas, 6 heads,
+  MLP 768) e **warm-start** dos blocos + embeddings de texto do `ckpt-v3`;
+  só os embeddings de código e o head (K=512) nascem novos.
+
+O estágio do VQ se aposenta sozinho (val L1 ≤ 0,05 ou 80k passos) gravando
+`runs/v4/vq.done`; a partir daí o run inteiro vai para o LM. Release:
+[`ckpt-v4`](https://github.com/Brunim757/king/releases/tag/ckpt-v4).
+
+```bash
+unzip king-v4-model.zip -d runs/v4
+./build/king_generate --bpe runs/v4/bpe.txt --vq runs/v4/vq.bin \
+  --lm runs/v4/lm.bin --prompt "fire dragon" --n 4 --steps 20 --cfg 5.0 \
+  --top-k 64 --colors 32 --out runs/v4/sample.png
+```
+
+## King v3 (baseline, ainda treinando)
 
 O v3 é o modelo **pequeno** que rende mais por hora de CPU: mesmo tokenizer VQ
 do v2 (8×8×64) e mesmo corpus limpo, mas um LM de ~2,6M (`d=192`, 4 camadas, 6
@@ -102,7 +131,8 @@ caption ──BPE──> text prefix ─┐
 ```
 
 **Stage 1 — VQ-VAE tokenizer.** Conv encoder `32×32×4 -> 8×8×64`, codebook
-`K=1024`, conv-transpose decoder. L1 reconstruction, straight-through
+`K=1024` (v4: encoder 128 channels, `K=512`), conv-transpose decoder plus a
+full-resolution 3×3 refinement layer in v4. L1 reconstruction, straight-through
 quantisation with commitment loss, dead-code reseeding. NHWC layout with
 im2col GEMM so the phone and the CI runner use the same fast path.
 
@@ -118,6 +148,7 @@ over ~20 steps with a cosine schedule.
 | v1 | 24 tokens | `d=128`, 4 layers, 4 heads, MLP 512 | 1.5M | `ckpt` |
 | v2 | 32 tokens | `d=384`, 6 layers, 8 heads, MLP 1536 | 12.1M | `ckpt-v2` |
 | v3 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768 | 2.6M | `ckpt-v3` |
+| v4 | 24 tokens | `d=192`, 4 layers, 6 heads, MLP 768, `K=512` | 2.4M | `ckpt-v4` |
 
 The sampler restricts each step to the top-k most likely codes (`--top-k 64`
 by default), which removes low-probability colour noise. The confidence score
@@ -133,19 +164,21 @@ Real, downloaded, captioned datasets — nothing synthetic is checked in.
 
 | source | licence | size | use |
 | --- | --- | --- | --- |
-| `Angais/pixel-art-atlas-1.4m` | CC0 | 1.4M 16×16 sprites, 6194 subjects | primary, subject-balanced |
-| `azygod/pixelart-172k` | MIT | 172k 32×32 icons | hash-sampled mix for sharper colour |
+| `Angais/pixel-art-atlas-1.4m` | CC0 | 1.4M 16×16 sprites, 6194 subjects | v1–v3 only (v4 dropped it) |
+| `azygod/pixelart-172k` | MIT | 172k 32×32 icons | primary 32×32 corpus |
+| `crawl-ref/crawl-ref` rltiles | public domain (RLTiles) | ~2.2k 32×32 fantasy tiles | v4: dragons, weapons, potions, armour, monsters |
 
 `scripts/fetch_data.py` decodes the Angais palette-token archive (one 259 MB
 zip, no PNG decoding) and balances train rows per subject. Fantasy/game
 subjects (`dragon`, `sword`, `knight`, `potion`, …) get a much larger cap so
 those prompts have real support. Azygod is mixed in at a fixed hash fraction.
 
-`scripts/fetch_data_v2.py` uses a wider Angais cap and **all 172k native 32×32
-azygod icons**, and strips the `"pixel art icon of a …"` boilerplate from their
-captions. That gives the larger LM cleaner prompts such as `"mint green
-computer monitor"` and `"golden sword"`. The result is packed once and cached
-by CI (`data/` for v1, `data_v2/` for v2 and v3):
+`scripts/fetch_data_v4.py` is the current corpus: **only native 32×32 sprites**,
+binary alpha, deduplicated, captions capped per subject. It streams the azygod
+parquet shards, sparse-clones the DCSS `rltiles` (individual PNGs, so no atlas
+parsing) and repeats the small fantasy set 8× in the training stream so
+`fire dragon` / `long sword` get real support. The result is cached by CI
+(`data/` for v1, `data_v2/` for v2/v3, `data_v4/` for v4):
 
 - `data/images.raw` — `32*32*4` bytes per sprite
 - `data/captions.txt` — one caption per line, same order
@@ -159,7 +192,8 @@ Everything runs on GitHub Actions. Independent pipelines share the same C++ code
 | workflow | model | cache dir | release |
 | --- | --- | --- | --- |
 | `train.yml` | v1, 1.5M | `runs/` | `ckpt` |
-| `train_v3.yml` | v3, 2.6M (ativo) | `runs/v3/` | `ckpt-v3` |
+| `train_v4.yml` | v4, 2.4M nativo 32×32 (ativo) | `runs/v4/` | `ckpt-v4` |
+| `train_v3.yml` | v3, 2.6M (baseline, ainda treinando) | `runs/v3/` | `ckpt-v3` |
 | `train_v2.yml` | v2, 12.1M (pausado) | `runs/v2/` | `ckpt-v2` |
 
 Each run:
@@ -173,14 +207,15 @@ Each run:
    backs the model up to the matching release.
 
 Checkpoints and the dataset are stored in the Actions cache and mirrored to the
-matching release (`ckpt` / `ckpt-v2` / `ckpt-v3`). Training never restarts from scratch: if
-a checkpoint exists but cannot be loaded, the trainer refuses to run instead of
-silently reinitialising.
+matching release (`ckpt` / `ckpt-v2` / `ckpt-v3` / `ckpt-v4`). Training never
+restarts from scratch: if a checkpoint exists but cannot be loaded, the trainer
+refuses to run instead of silently reinitialising.
 
 Manual runs:
 
 ```bash
 gh workflow run train.yml -f vq_minutes=60 -f fresh_codes=1
+gh workflow run train_v4.yml -f job_minutes=330
 gh workflow run train_v3.yml -f job_minutes=330
 gh workflow run train_v2.yml -f job_minutes=330
 ```
@@ -212,4 +247,5 @@ src/                    implementations + PNG I/O
 apps/                   trainers, dump/generate tools, benchmarks, gradcheck
 scripts/fetch_data.py   dataset download + packing (v1)
 scripts/fetch_data_v2.py dataset v2: full native 32x32 azygod + clean captions
+scripts/fetch_data_v4.py dataset v4: native 32x32 only (azygod + DCSS rltiles)
 ```

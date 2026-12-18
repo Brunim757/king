@@ -172,6 +172,66 @@ inline bool load_ckpt(const std::string& path, const std::vector<CkptEntry>& ps,
   return true;
 }
 
+// Loads only the tensors whose name AND size match.  Used to warm-start a model
+// from a checkpoint with a different codebook (e.g. v4 LM from v3): the
+// transformer blocks are copied, code embeddings are left fresh.  Returns the
+// number of tensors copied, or -1 on a broken file.
+inline int load_ckpt_partial(const std::string& path,
+                             const std::vector<CkptEntry>& ps, uint64_t* step,
+                             std::string* meta) {
+  using namespace ckpt_detail;
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return -1;
+  std::fseek(f, 0, SEEK_END);
+  const long sz = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  if (sz <= 0) {
+    std::fclose(f);
+    return -1;
+  }
+  std::vector<uint8_t> b(static_cast<size_t>(sz));
+  const size_t got = std::fread(b.data(), 1, b.size(), f);
+  std::fclose(f);
+  if (got != b.size()) return -1;
+
+  Reader r{b.data(), b.size()};
+  const char magic[] = "KINGCKPT1\n";
+  if (!r.has(10) || std::memcmp(r.p, magic, 10) != 0) {
+    std::fprintf(stderr, "ckpt: bad magic in %s\n", path.c_str());
+    return -1;
+  }
+  r.off += 10;
+  (void)r.u32();  // optimizer flag
+  const uint64_t st = r.u64();
+  const std::string m = r.str();
+  const uint32_t n = r.u32();
+  if (!r.ok) return -1;
+  int copied = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const std::string name = r.str();
+    const uint64_t cnt = r.u64();
+    if (!r.ok) return -1;
+    Param* dst = nullptr;
+    for (const auto& e : ps) {
+      if (e.name == name && e.p->d.size() == cnt) {
+        dst = e.p;
+        break;
+      }
+    }
+    if (dst) {
+      for (auto& v : dst->d) v = r.f32();
+      if (!r.ok) return -1;
+      ++copied;
+    } else {
+      if (!r.has(static_cast<size_t>(cnt) * 4)) return -1;
+      r.off += static_cast<size_t>(cnt) * 4;
+    }
+  }
+  if (step) *step = st;
+  if (meta) *meta = m;
+  return copied;
+}
+
 // Reads only the header (step + architecture meta), without touching tensors.
 // Used by the sampler to configure itself from the checkpoint instead of
 // relying on command-line flags that must match the trained model.

@@ -1,0 +1,73 @@
+name: publish-v4
+
+# Restore the newest *final* v4 checkpoint and publish it to the `ckpt-v4`
+# release.  The final- prefix is important: a concurrently starting training
+# run saves an intermediate cache, and publishing that would ship stale steps.
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["train-v4"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore latest v4 checkpoint cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runs/v4
+          key: king-v4-ckpt-publish-${{ github.run_id }}
+          restore-keys: |
+            king-v4-ckpt-final-
+
+      - name: Collect model files
+        run: |
+          ls -lh runs/v4/ || true
+          test -s runs/v4/vq.bin
+          test -s runs/v4/bpe.txt
+          mkdir -p out
+          if [ -s runs/v4/lm_weights.bin ]; then
+            cp runs/v4/lm_weights.bin out/lm.bin
+          else
+            test -s runs/v4/lm.bin
+            cp runs/v4/lm.bin out/lm.bin
+          fi
+          cp runs/v4/vq.bin runs/v4/bpe.txt out/
+          (cd out && zip -j king-v4-model.zip lm.bin vq.bin bpe.txt)
+          ls -lh out/
+
+      - name: Publish v4 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > NOTES.md <<'EOF'
+          King v4 - MaskGIT enxuto (~2,4M) sobre sprites nativos 32x32, treino continuo.
+
+          Diferente do v3: sem dados 16x16 esticados, tokenizer refeito
+          (enc 128, codebook 512, refinamento 3x3 em 32x32) e corpus com
+          tiles de fantasia 32x32 (DCSS rltiles, dominio publico).
+
+          Arquivos:
+          - lm.bin: gerador MaskGIT (64 tokens, 192 dim, 4 camadas, K=512)
+          - vq.bin: tokenizer VQ-VAE (8x8 tokens, enc 128, codebook 512)
+          - bpe.txt: BPE de 2048 tokens (o mesmo do v3)
+          - king-v4-model.zip: os tres juntos
+
+          Uso:
+          unzip king-v4-model.zip -d runs/v4
+          ./build/king_generate --bpe runs/v4/bpe.txt --vq runs/v4/vq.bin --lm runs/v4/lm.bin --prompt "fire dragon" --n 4 --steps 20 --cfg 5 --top-k 64
+          EOF
+          sed -i 's/^          //' NOTES.md
+          if ! gh release view ckpt-v4 >/dev/null 2>&1; then
+            gh release create ckpt-v4 --title "King v4 checkpoints" --notes-file NOTES.md
+          else
+            gh release edit ckpt-v4 --notes-file NOTES.md
+          fi
+          gh release upload ckpt-v4 out/lm.bin out/vq.bin out/bpe.txt out/king-v4-model.zip --clobber

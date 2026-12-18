@@ -16,6 +16,10 @@ struct VQStats {
 // VQ-VAE tokenizer: 32x32x4 RGBA -> 8x8 grid of D-dim vectors -> K codes.
 // The decoder reconstructs the sprite.  Straight-through estimator with
 // codebook + commitment losses; everything is one AdamW parameter list.
+//
+// The decoder keeps the full 32x32 feature map until the last 3x3 layer (d4)
+// instead of going straight from 16x16 to RGBA: that removes the soft
+// checkerboard the old transposed-conv-only decoder left on every sprite.
 struct VQVAE {
   int size = 32, in_ch = 4, enc = 64, D = 64, K = 1024, L = 8;
   bool count_hits = true;
@@ -23,6 +27,7 @@ struct VQVAE {
   Conv2d e1, e2, e3;   // 32->16->8, then 3x3 projection to D
   Conv2d d1;           // 8x8 3x3
   ConvT2d d2, d3;      // 8->16->32
+  Conv2d d4;           // 32x32 3x3 refinement, enc -> rgba
 
   Param code;               // [K, D]
   std::vector<int> hits;    // code usage counts (diagnostics / dead-code reset)
@@ -32,7 +37,7 @@ struct VQVAE {
   std::vector<float> o1, h1, o2, h2, ze;  // encoder pre-activations + latent
   std::vector<int> idx;                   // [L*L] chosen codes
   std::vector<float> zq;                  // [D, L*L] quantized latent
-  std::vector<float> p1, q1, p2, q2, p3, rec;
+  std::vector<float> p1, q1, p2, q2, p3, q3, p4, rec;
 
   void init(Rng& rng);
   void params(std::vector<Param*>& ps);

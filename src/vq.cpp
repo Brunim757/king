@@ -13,7 +13,8 @@ void VQVAE::init(Rng& rng) {
   e3.init(enc, D, 3, 1, 1, rng);      // 8 -> 8, D channels
   d1.init(D, enc, 3, 1, 1, rng);
   d2.init(enc, enc, 4, 2, 1, rng);    // 8 -> 16
-  d3.init(enc, in_ch, 4, 2, 1, rng);  // 16 -> 32
+  d3.init(enc, enc, 4, 2, 1, rng);    // 16 -> 32
+  d4.init(enc, in_ch, 3, 1, 1, rng);  // 32 -> 32, rgb
   // Codes live in the same space as encoder outputs but are not weight-decayed.
   code.init(static_cast<size_t>(K) * D, 2.f / std::sqrt(static_cast<float>(D)),
             rng, false);
@@ -30,6 +31,7 @@ void VQVAE::params(std::vector<Param*>& ps) {
   d1.params(ps);
   d2.params(ps);
   d3.params(ps);
+  d4.params(ps);
   ps.push_back(&code);
 }
 
@@ -81,15 +83,19 @@ void VQVAE::decode(const std::vector<float>& zq_in, std::vector<float>& out) {
   q1.resize(p1.size());
   p2.resize(static_cast<size_t>(enc) * H1 * H1);
   q2.resize(p2.size());
-  p3.resize(static_cast<size_t>(in_ch) * size * size);
-  rec.resize(p3.size());
+  p3.resize(static_cast<size_t>(enc) * size * size);
+  q3.resize(p3.size());
+  p4.resize(static_cast<size_t>(in_ch) * size * size);
+  rec.resize(p4.size());
 
   d1.forward(zq_in.data(), H2, H2, p1.data());
   for (size_t i = 0; i < p1.size(); ++i) q1[i] = relu(p1[i]);
   d2.forward(q1.data(), H2, H2, p2.data());
   for (size_t i = 0; i < p2.size(); ++i) q2[i] = relu(p2[i]);
   d3.forward(q2.data(), H1, H1, p3.data());
-  for (size_t i = 0; i < p3.size(); ++i) rec[i] = std::tanh(p3[i]);
+  for (size_t i = 0; i < p3.size(); ++i) q3[i] = relu(p3[i]);
+  d4.forward(q3.data(), size, size, p4.data());
+  for (size_t i = 0; i < p4.size(); ++i) rec[i] = std::tanh(p4[i]);
   out = rec;
 }
 
@@ -105,20 +111,23 @@ VQStats VQVAE::train_one(const float* img, float beta) {
   VQStats st;
 
   // L1 reconstruction.  d|e|/de = sign(e); then through tanh.
-  std::vector<float> dp3(rec.size());
+  std::vector<float> dp4(rec.size());
   double l1 = 0;
   for (size_t i = 0; i < rec.size(); ++i) {
     const float t = rec[i];
     const float e = t - img[i];
     l1 += std::fabs(e);
     const float s = e > 0.f ? 1.f : (e < 0.f ? -1.f : 0.f);
-    dp3[i] = s * (1.f - t * t) / Npix;
+    dp4[i] = s * (1.f - t * t) / Npix;
   }
   st.recon = static_cast<float>(l1 / rec.size());
 
-  std::vector<float> dd2, dd1, dzq;
+  std::vector<float> dd3, dd2, dd1, dzq;
+  dd3.resize(p3.size());
+  d4.backward(dp4.data(), dd3.data());
+  for (size_t i = 0; i < dd3.size(); ++i) dd3[i] *= drelu(p3[i]);
   dd2.resize(p2.size());
-  d3.backward(dp3.data(), dd2.data());
+  d3.backward(dd3.data(), dd2.data());
   for (size_t i = 0; i < dd2.size(); ++i) dd2[i] *= drelu(p2[i]);
   dd1.resize(p1.size());
   d2.backward(dd2.data(), dd1.data());
@@ -207,7 +216,7 @@ std::vector<CkptEntry> vq_entries(VQVAE& m) {
       {"e2.b", &m.e2.b}, {"e3.w", &m.e3.w}, {"e3.b", &m.e3.b},
       {"d1.w", &m.d1.w}, {"d1.b", &m.d1.b}, {"d2.w", &m.d2.w},
       {"d2.b", &m.d2.b}, {"d3.w", &m.d3.w}, {"d3.b", &m.d3.b},
-      {"code", &m.code},
+      {"d4.w", &m.d4.w}, {"d4.b", &m.d4.b}, {"code", &m.code},
   };
 }
 
