@@ -120,6 +120,12 @@ int main(int argc, char** argv) {
   const int seed = argi(argc, argv, "--seed", 1);
   const int filters = argi(argc, argv, "--filters", 0);
   const double lr = argf(argc, argv, "--lr", 2e-4);
+  // Cosine decay from `lr` (at step 0) to `lr_min` at `lr_decay` steps, then
+  // flat.  0 disables it (old constant-rate behaviour).  With a constant
+  // 3e-4 the LM never settles: val CE drifted 2.35 -> 2.6 between 365k and
+  // 1.0M steps, because every batch overshoots the minimum.
+  const double lr_min = argf(argc, argv, "--lr-min", 0.0);
+  const double lr_decay = argf(argc, argv, "--lr-decay", 0.0);
   const double wd = argf(argc, argv, "--wd", 0.01);
   const double cfg_drop = argf(argc, argv, "--cfg-drop", 0.1);
   const double minutes = argf(argc, argv, "--minutes", 0);
@@ -324,7 +330,13 @@ int main(int argc, char** argv) {
     LMBatch b;
     make_batch(lm, prefixes, codes, 0, idxs, rng, b, 0, flip != 0);
     const float ce = lm.train_batch(b, static_cast<float>(cfg_drop), rng);
-    adam.lr = static_cast<float>(lr) *
+    double lr_now = lr;
+    if (lr_decay > 0.0) {
+      const double t = std::min(1.0, static_cast<double>(step) / lr_decay);
+      const double c = 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
+      lr_now = lr_min + (lr - lr_min) * c;
+    }
+    adam.lr = static_cast<float>(lr_now) *
               std::min(1.f, static_cast<float>(step + 1) / 500.f);
     const float gn = adam.step(ps);
     ++step;

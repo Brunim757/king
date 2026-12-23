@@ -247,7 +247,7 @@ jobs:
             --grid runs/v4/lm_grid.png \
             --k "$VQ_K" \
             --batch 16 --steps 100000000 --minutes "$lm_min" \
-            --lr 3e-4 --wd 0.01 --cfg-drop 0.1 --t-txt 24 \
+            --lr 3e-4 --lr-min 3e-5 --lr-decay 1500000 --wd 0.01 --cfg-drop 0.1 --t-txt 24 \
             --d 192 --layers 4 --heads 6 --hidden 768 \
             --val-n 64 --flip 1 --top-k 64 \
             --save 500 --log 10 --val-every 250 --grid-every 1000 \
